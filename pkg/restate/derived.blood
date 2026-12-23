@@ -4,13 +4,13 @@ namespace restate
 
 /// The deriver passes `ServiceKind` and `HandlerKind` as their positions.
 pub fn restate.derived.service(mut out: Vec<ServiceDef>, name: str, kind_code: u8, doc: str) {
-    let kind: ServiceKind = match kind_code { 0 => .Service, 1 => .Object, _ => .Workflow }
+    let kind: ServiceKind = match kind_code { 0 => .Service, 1 => .Object, 2 => .Workflow, _ => .Actor }
     out.push(ServiceDef { name: name.clone(), kind, doc: doc.clone(), handlers: [] })
 }
 
 /// Adds a handler to the service described last.
 pub fn restate.derived.handler(mut out: Vec<ServiceDef>, name: str, kind_code: u8, doc: str, takes_input: bool, returns_output: bool) {
-    let kind: HandlerKind = match kind_code { 0 => .Unkeyed, 1 => .Exclusive, 2 => .SharedObject, 3 => .Run, _ => .SharedWorkflow }
+    let kind: HandlerKind = match kind_code { 0 => .Unkeyed, 1 => .Exclusive, 2 => .SharedObject, 3 => .Run, 4 => .SharedWorkflow, 5 => .Actor, _ => .View }
     let n = out.len()
     if n > 0 { out[n - 1].handlers.push(HandlerDef { name: name.clone(), kind, doc: doc.clone(), takes_input, returns_output }) }
 }

@@ -1,0 +1,173 @@
+/// The connection's side of an actor's attempt: it feeds the state machine, sends what comes out of it, and
+/// keeps the attempt alive. None of it needs the handler, so Restate gets an answer when it shuts an attempt
+/// down, however busy the handler is and even if it has no thread yet.
+namespace restate
+
+/// An actor's attempt that hasn't got a thread yet.
+linear struct ActorStart {
+    job: Job,
+    vm: ActorVm,
+    wakes: std.sync.Channel<Wake>,
+    outlet: Outlet,
+    crew: Crew,
+}
+
+fn ActorStart.discard(move s: ActorStart) needs { Runtime } {
+    let ActorStart { vm, wakes, outlet, crew, .. } = move s
+    vm.close()
+    std.sync.Channel.release(move wakes)
+    outlet.release()
+    crew.release()
+}
+
+/// An actor's attempt, from its request until both sides of its stream are closed.
+linear struct LiveActor {
+    stream: u32,
+    vm: ActorVm,
+    wakes: std.sync.Sink<Wake>,
+    /// Taken out once Restate's first message is in and the handler can run.
+    start: Option<ActorStart>,
+    /// When either side last sent something.
+    active_ms: u64,
+    /// How long the attempt may be silent while its handler works.
+    beat_ms: u64,
+}
+
+/// How often to send a heartbeat: three times within the inactivity timeout.
+fn beat_interval(services: [ServiceDef], service: str, handler: str) -> u64 {
+    let timeout = ACTOR_INACTIVITY_MS
+    for s in services {
+        if s.name != service { continue }
+        for h in s.handlers {
+            if h.name == handler { timeout = h.settings.inactivity_timeout ?? s.settings.inactivity_timeout ?? timeout }
+        }
+    }
+    std.num.max<u64>(timeout / 3, 1)
+}
+
+fn LiveActor.release(move a: LiveActor) needs { Runtime } {
+    let LiveActor { vm, wakes, start, .. } = move a
+    vm.close()
+    std.sync.Sink.release(move wakes)
+    if move start is .Some(s) { s.discard() }
+}
+
+/// Ends the attempt because its stream is gone. Whatever its handler still tries then fails.
+fn LiveActor.abandon(move a: LiveActor) needs { Runtime } {
+    a.close_input()
+    a.release()
+}
+
+priv fn LiveActor.wake(a: LiveActor, wake: u32) { if wake != 0 { let _ = a.wakes.send(Wake {}) } }
+
+priv fn LiveActor.close_input(a: LiveActor) needs { Runtime } {
+    let wake: u32 = 0
+    let _ = Runtime.er_notify_input_closed(a.vm.raw, mut wake)
+    a.wake(wake)
+}
+
+/// The attempt can run, or never will.
+priv fn LiveActor.is_decided(a: LiveActor) -> bool needs { Runtime } {
+    let ready: u32 = 0
+    Runtime.er_is_ready(a.vm.raw, mut ready) != 0 || ready != 0
+}
+
+fn actor_index(actors: Vec<LiveActor>, stream: u32) -> Option<u64> {
+    for i in 0..actors.len_linear() { if actors[i].stream == stream { return .Some(i) } }
+    .None
+}
+
+fn drop_actor(mut actors: Vec<LiveActor>, stream: u32) needs { Runtime } {
+    if actor_index(actors, stream) is .Some(i) && (try actors.swap_remove(i)) is .Ok(a) { a.abandon() }
+}
+
+/// Passes request bytes on, and queues the handler for a thread once it can run. False if there is no such
+/// actor on `stream`.
+fn feed_actor(mut w: Wire, mut actors: Vec<LiveActor>, crew: Crew, stream: u32, bytes: [u8], last: bool) -> bool needs { Runtime, std.sys.Net } {
+    let .Some(i) = actor_index(actors, stream) else { return false }
+    actors[i].active_ms = Runtime.monotonic_ms()
+    if bytes.len() > 0 {
+        let wake: u32 = 0
+        // A failure sticks to the state machine, which has queued its message to Restate.
+        let _ = Runtime.er_notify_input(actors[i].vm.raw, bytes, mut wake)
+        actors[i].wake(wake)
+    }
+    if last { actors[i].close_input() }
+    if actors[i].is_decided() && std.mem.replace(mut actors[i].start, .None) is .Some(start) { crew.assign_actor(move start) }
+    pump_actor(mut w, mut actors, stream)
+    true
+}
+
+/// Sends what the state machine has queued, and ends the response after the last of it.
+fn pump_actor(mut w: Wire, mut actors: Vec<LiveActor>, stream: u32) needs { Runtime } {
+    let .Some(i) = actor_index(actors, stream) else { return }
+    let last: u32 = 0
+    if Runtime.er_take_output(actors[i].vm.raw, mut last) != 0 {
+        w.break_off(stream)
+        return
+    }
+    let bytes = actors[i].vm.scratch()
+    if bytes.len() > 0 { actors[i].active_ms = Runtime.monotonic_ms() }
+    if w.reply_index(stream) is .Some(r) {
+        w.replies[r].backlog.push_bytes(bytes)
+        if last != 0 { w.replies[r].ended = true }
+    }
+    if last != 0 && (try actors.swap_remove(i)) is .Ok(a) { a.release() }
+}
+
+/// Sends the heartbeats that are due, and returns how many nanoseconds there are until the next.
+fn keep_alive(mut w: Wire, mut actors: Vec<LiveActor>) -> Option<u64> needs { Runtime } {
+    if actors.len_linear() == 0 { return .None }
+    let now = Runtime.monotonic_ms()
+    let next: u64 = std.u64.MAX
+    let due: Vec<u32> = []
+    for i in 0..actors.len_linear() {
+        if now >= actors[i].active_ms + actors[i].beat_ms {
+            // A handler that waits doesn't start to work before Restate has sent something.
+            actors[i].active_ms = now
+            let sent: u32 = 0
+            if Runtime.er_heartbeat(actors[i].vm.raw, mut sent) == 0 && sent != 0 { due.push(actors[i].stream) }
+        }
+        next = std.num.min<u64>(next, actors[i].active_ms + actors[i].beat_ms - now)
+    }
+    for stream in due { pump_actor(mut w, mut actors, stream) }
+    .Some(next * 1_000_000)
+}
+
+/// Ends every attempt because the process goes away. Restate then starts them again at once.
+fn shut_down_actors(mut w: Wire, mut actors: Vec<LiveActor>) needs { Runtime } {
+    while actors.len_linear() > 0 {
+        let last = actors.len_linear() - 1
+        let stream = actors[last].stream
+        // What Restate does to end an attempt, and so the answer is the same.
+        actors[last].close_input()
+        pump_actor(mut w, mut actors, stream)
+        // Unless that was the end of it.
+        drop_actor(mut actors, stream)
+    }
+}
+
+/// Runs an actor's handler, and reports what came of it. The connection does the rest.
+fn run_actor(move start: ActorStart) needs { Runtime, Dispatch, std.sys.Net } {
+    let ActorStart { job, vm, wakes, outlet, crew } = move start
+    let (input, a) = ActorAttempt.begin(move vm, move wakes, move outlet)
+    if input is .Some(body) {
+        let Job { service, handler, kind, .. } = job
+        if kind == .View {
+            let ctx = ViewContext { base: move a }
+            let got = try Dispatch.invoke_view(service, handler, mut ctx, body)
+            let ViewContext { base } = move ctx
+            a = move base
+            a.finish(got)
+        } else {
+            let ctx = ActorContext { base: move a }
+            let got = try Dispatch.invoke_actor(service, handler, mut ctx, body)
+            let ActorContext { base } = move ctx
+            a = move base
+            a.finish(got)
+        }
+    }
+    a.close()
+    crew.dismiss_actor()
+    crew.release()
+}

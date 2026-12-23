@@ -114,6 +114,8 @@ priv fn invoke(move ctx: Context, job: Job, move input: HandlerInput) -> (Contex
             let SharedWorkflowContext { base, .. } = move own
             (move base, got)
         },
+        // The server never brings these here, see [[run_actor]].
+        .Actor | .View => (move ctx, .Err(no_handler(service, handler))),
     }
 }
 

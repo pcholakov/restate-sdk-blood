@@ -1,0 +1,580 @@
+/// The contexts of actors. An attempt of an actor's handler runs from its first line: Restate keeps no
+/// journal of it, so nothing is replayed, and a call without an idempotency key is a new call every time.
+///
+/// The connection's thread owns the exchange with Restate, see `actor_link.blood`. The handler's thread
+/// makes the calls and takes their results, which is all that happens here.
+namespace restate
+
+/// One thread's handle on the state machine of an actor's attempt. Linear, so it is freed exactly once.
+linear struct ActorVm { priv raw: u64 }
+
+/// Tells a handler that waits to look again.
+struct Wake {}
+
+fn ActorVm.open(headers: [Header]) -> ActorVm needs { Runtime } fails { VmRefused } {
+    let raw = std.bytes.Bytes.new()
+    put_headers(mut raw, headers)
+    let status: i32 = 0
+    let vm = ActorVm { raw: Runtime.er_new(raw, mut status) }
+    if status != 0 {
+        let refused = vm.refusal()
+        vm.close()
+        fail refused
+    }
+    vm
+}
+
+fn ActorVm.share(vm: ActorVm) -> ActorVm needs { Runtime } { ActorVm { raw: Runtime.er_share(vm.raw) } }
+
+fn ActorVm.close(move vm: ActorVm) needs { Runtime } {
+    let ActorVm { raw } = move vm
+    Runtime.er_free(raw)
+}
+
+fn ActorVm.response_head(vm: ActorVm) -> (u16, Vec<Header>) needs { Runtime } fails { Error } {
+    vm.ok(Runtime.er_response_head(vm.raw))?
+    let bytes = vm.scratch()
+    let r = std.bytes.Reader.new(bytes)
+    let status = read_u16(mut r)
+    (status, read_headers(mut r))
+}
+
+/// Copies out what the last call left in the scratch buffer.
+fn ActorVm.scratch(vm: ActorVm) -> Vec<u8> needs { Runtime } {
+    let n = Runtime.er_scratch_len(vm.raw)
+    let out = std.bytes.Bytes.zeroed(n)
+    Runtime.er_scratch_copy(vm.raw, mut out.slice_mut(0, n))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Why the last call failed.
+priv fn ActorVm.refusal(vm: ActorVm) -> VmRefused needs { Runtime } {
+    let bytes = vm.scratch()
+    let r = std.bytes.Reader.new(bytes)
+    let code = read_u16(mut r)
+    VmRefused { code, message: read_str(mut r) }
+}
+
+/// `ERR_INPUT` in `core/src/actor.rs`.
+priv const REFUSED_INPUT: i32 = -5
+
+/// Turns a status into what the handler sees. A value that Restate would refuse fails that call alone.
+/// Anything else means that the attempt is over.
+fn ActorVm.ok(vm: ActorVm, status: i32) needs { Runtime } fails { Error } {
+    if status == 0 { return }
+    if status == REFUSED_INPUT {
+        let VmRefused { code, message } = vm.refusal()
+        fail Error.Terminal { code, message }
+    }
+    fail Error.AttemptEnded
+}
+
+// ── The attempt ─────────────────────────────────────────────────────────────────────────────
+
+/// A call this attempt made that hasn't been answered.
+@derive(Copy)
+priv struct OpenCall {
+    id: u32,
+    result: u32,
+    /// It is to be cancelled as soon as its invocation id is there.
+    doomed: bool = false,
+}
+
+/// What handlers and views have in common.
+linear struct ActorAttempt {
+    priv vm: ActorVm,
+    priv wakes: std.sync.Channel<Wake>,
+    priv outlet: Outlet,
+    priv id: str,
+    priv key: str,
+    priv attempt: u32,
+    priv headers: Vec<Header>,
+    priv idempotency_key: Option<str>,
+    priv scope: Option<str>,
+    priv limit_key: Option<str>,
+    /// What came of the handler's calls. The state machine gives each result out once.
+    priv settled: std.Map<u32, Outcome> = std.Map<u32, Outcome>.new(),
+    /// Results of others that this attempt waits for: calls, signals and attached invocations.
+    priv awaited: Vec<u32> = [],
+    priv calls: Vec<OpenCall> = [],
+    /// How many signals of each name were asked for.
+    priv signals: std.Map<str, u32> = std.Map<str, u32>.new(),
+    /// Whether the invocation was cancelled.
+    priv cancelled: bool,
+    /// The cancellation found nothing to fail, so the next call or signal fails instead.
+    priv refusing: bool,
+}
+
+/// Reads the handler's input. Fails when the attempt ended before a thread was free for it.
+fn ActorAttempt.begin(move vm: ActorVm, move wakes: std.sync.Channel<Wake>, move outlet: Outlet) -> (Option<Vec<u8>>, ActorAttempt) needs { Runtime } {
+    let bytes = if Runtime.er_input(vm.raw) == 0 { vm.scratch() } else { [] }
+    if bytes.len() == 0 {
+        return (.None, ActorAttempt {
+            vm: move vm, wakes: move wakes, outlet: move outlet, id: "", key: "", attempt: 0, headers: [],
+            idempotency_key: .None, scope: .None, limit_key: .None, cancelled: false, refusing: false,
+        })
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let id = read_str(mut r)
+    let key = read_str(mut r)
+    let attempt = read_u32(mut r)
+    let cancelled = read_u32(mut r) != 0
+    let headers = read_headers(mut r)
+    let idempotency_key = read_opt_str(mut r)
+    let scope = read_opt_str(mut r)
+    let limit_key = read_opt_str(mut r)
+    let body = read_rest(mut r)
+    (.Some(body), ActorAttempt {
+        vm: move vm, wakes: move wakes, outlet: move outlet, id, key, attempt, headers,
+        idempotency_key, scope, limit_key, cancelled, refusing: cancelled,
+    })
+}
+
+fn ActorAttempt.close(move a: ActorAttempt) needs { Runtime } {
+    let ActorAttempt { vm, wakes, outlet, .. } = move a
+    vm.close()
+    std.sync.Channel.release(move wakes)
+    outlet.release()
+}
+
+/// Checks an action's status, and has the connection send what the action queued.
+priv fn ActorAttempt.sent(a: ActorAttempt, status: i32) needs { Runtime } fails { Error } {
+    a.vm.ok(status)?
+    if Runtime.er_announce(a.vm.raw) != 0 { a.outlet.send(.Flush) }
+}
+
+priv fn cancelled_error() -> Error { .Terminal { code: CANCELLED, message: "cancelled" } }
+
+// ── Results ─────────────────────────────────────────────────────────────────────────────────
+
+/// Takes the next notification, if there is one. With `wait` the caller then has to wait for a [[Wake]].
+///
+/// Restate counts a notification that was taken as acted on. It restarts an attempt that it shut down
+/// before all of them were, and suspends it otherwise. So only a handler that waits, asks or acts takes them.
+priv fn ActorAttempt.take(mut a: ActorAttempt, wait: bool) -> bool needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    a.vm.ok(Runtime.er_next(a.vm.raw, if wait { 1 } else { 0 }, mut handle))?
+    if handle == 0 { return false }
+    if handle == Runtime.er_cancel_handle() {
+        a.on_cancel()?
+        return true
+    }
+    let got = read_outcome(a.vm.scratch()) ?? Outcome.Void
+    if got is Outcome.InvocationId { id } {
+        a.on_call_id(handle, id)?
+        a.settled.insert(handle, move got)
+        return true
+    }
+    a.calls.retain { c => c.result != handle }
+    // The answer to something that a cancellation already failed is dropped.
+    if !a.settled.contains(handle) { a.settled.insert(handle, move got) }
+    a.awaited.retain { h => h != handle }
+    true
+}
+
+/// Takes everything that is there.
+priv fn ActorAttempt.drain(mut a: ActorAttempt) needs { Runtime } fails { Error } {
+    while a.take(false)? {}
+}
+
+/// Takes one notification, and waits for it if it has to.
+priv fn ActorAttempt.progress(mut a: ActorAttempt) needs { Runtime } fails { Error } {
+    while !a.take(true)? {
+        // The channel keeps a wake that comes before this. It closes when the connection is gone.
+        let _ = try { a.wakes.recv()? } catch { std.sync.ChannelClosed {} => fail Error.AttemptEnded }
+    }
+}
+
+/// Fails every wait for someone else's result, and cancels the calls that have none yet.
+priv fn ActorAttempt.on_cancel(mut a: ActorAttempt) needs { Runtime } fails { Error } {
+    if a.cancelled { return }
+    a.cancelled = true
+    a.refusing = a.awaited.len() == 0
+    for h in a.awaited { a.settled.insert(h, Outcome.Failure { code: CANCELLED, message: "cancelled", metadata: [] }) }
+    a.awaited.clear()
+    for i in 0..a.calls.len() {
+        let known: Option<str> = match a.settled.get_view(a.calls[i].id) {
+            .Some(Outcome.InvocationId { id }) => .Some(id.clone()),
+            _ => .None,
+        }
+        match known {
+            .Some(id) => a.sent(Runtime.er_cancel_invocation(a.vm.raw, id))?,
+            .None => a.calls[i].doomed = true,
+        }
+    }
+    a.calls.retain { c => c.doomed }
+}
+
+priv fn ActorAttempt.on_call_id(mut a: ActorAttempt, handle: u32, id: str) needs { Runtime } fails { Error } {
+    if (a.calls.find_index { c => c.id == handle && c.doomed }) is .Some(i) {
+        let _ = try a.calls.swap_remove(i)
+        a.sent(Runtime.er_cancel_invocation(a.vm.raw, id))?
+    }
+}
+
+/// Fails the first call or signal after a cancellation that found nothing else to fail.
+priv fn ActorAttempt.admit(mut a: ActorAttempt) needs { Runtime } fails { Error } {
+    a.drain()?
+    if a.refusing {
+        a.refusing = false
+        fail cancelled_error()
+    }
+}
+
+priv fn ActorAttempt.await_handle(mut a: ActorAttempt, handle: u32) needs { Runtime } fails { Error } {
+    while !a.settled.contains(handle) { a.progress()? }
+}
+
+/// The result of a [[Future]], leaving only how it ended for later waits that name its handle.
+priv fn ActorAttempt.consume(mut a: ActorAttempt, handle: u32) -> Outcome needs { Runtime } fails { Error } {
+    a.await_handle(handle)?
+    let got = a.settled.take_or(handle, Outcome.Void)
+    a.settled.insert(handle, if got is Outcome.Failure { .. } { got.clone() } else { Outcome.Void })
+    raise(move got)?
+}
+
+priv fn ActorAttempt.first_settled(a: ActorAttempt, handles: [Handle], ok_only: bool) -> Option<u64> {
+    for i in 0..handles.len() {
+        match a.settled.get_view(handles[i].raw) {
+            .None => (),
+            .Some(Outcome.Failure { .. }) => if !ok_only { return .Some(i) },
+            .Some(_) => return .Some(i),
+        }
+    }
+    .None
+}
+
+priv fn ActorAttempt.pending(a: ActorAttempt, handles: [Handle]) -> bool { handles.any { h => !a.settled.contains(h.raw) } }
+
+fn ActorAttempt.wait_any(mut a: ActorAttempt, handles: [Handle]) -> u64 needs { Runtime } fails { Error } {
+    loop {
+        a.drain()?
+        if a.first_settled(handles, false) is .Some(i) { return i }
+        a.progress()?
+    }
+}
+
+fn ActorAttempt.wait_any_ok(mut a: ActorAttempt, handles: [Handle]) -> Option<u64> needs { Runtime } fails { Error } {
+    loop {
+        a.drain()?
+        if a.first_settled(handles, true) is .Some(i) { return .Some(i) }
+        if !a.pending(handles) { return .None }
+        a.progress()?
+    }
+}
+
+fn ActorAttempt.wait_all(mut a: ActorAttempt, handles: [Handle]) needs { Runtime } fails { Error } {
+    while a.pending(handles) { a.progress()? }
+}
+
+fn ActorAttempt.wait_all_ok(mut a: ActorAttempt, handles: [Handle]) needs { Runtime } fails { Error } {
+    loop {
+        a.drain()?
+        for h in handles {
+            if a.settled.get_view(h.raw) is .Some(Outcome.Failure { code, message, metadata }) {
+                fail Error.Terminal { code, message: message.clone(), metadata: metadata.clone() }
+            }
+        }
+        if !a.pending(handles) { return }
+        a.progress()?
+    }
+}
+
+/// Whether the invocation was cancelled, as far as Restate has told.
+fn ActorAttempt.is_cancelled(mut a: ActorAttempt) -> bool needs { Runtime } fails { Error } {
+    a.drain()?
+    a.cancelled
+}
+
+// ── Actions ─────────────────────────────────────────────────────────────────────────────────
+
+fn ActorAttempt.start_call<O, D: std.Copy>(mut a: ActorAttempt, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } {
+    a.admit()?
+    let id: u32 = 0
+    let result: u32 = 0
+    a.sent(Runtime.er_call(a.vm.raw, request.target.encode(), request.input, mut id, mut result))?
+    a.calls.push(OpenCall { id, result })
+    a.awaited.push(result)
+    Future { handle: result, source: Invocation { id }, decoder: request.decoder }
+}
+
+fn ActorAttempt.send_after<O, D>(mut a: ActorAttempt, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } {
+    let at: u64 = if delay.ns > 0 { Runtime.wall_ms() + (delay.ns / 1_000_000).to_u64() } else { 0 }
+    let id: u32 = 0
+    a.sent(Runtime.er_send(a.vm.raw, request.target.encode(), request.input, at, mut id))?
+    Invocation { id }
+}
+
+fn ActorAttempt.wait<T, S, D: ReplyDecoder<T>>(mut a: ActorAttempt, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } {
+    decode_with<T, D>(f.decoder, a.consume(f.handle)?)?
+}
+
+fn ActorAttempt.id_of<H: InvocationHandle>(mut a: ActorAttempt, handle: H) -> str needs { Runtime } fails { Error } {
+    let i = handle.invocation()
+    a.await_handle(i.id)?
+    match a.settled.get_view(i.id) {
+        .Some(Outcome.InvocationId { id }) => id.clone(),
+        _ => fail Error.terminal("the runtime sent no invocation id"),
+    }
+}
+
+fn ActorAttempt.cancel(mut a: ActorAttempt, invocation_id: str) needs { Runtime } fails { Error } {
+    a.sent(Runtime.er_cancel_invocation(a.vm.raw, invocation_id))?
+}
+
+fn ActorAttempt.attach<O>(mut a: ActorAttempt, started: [u8]) -> Future<O> needs { Runtime } fails { Error } {
+    a.admit()?
+    let handle: u32 = 0
+    a.sent(Runtime.er_attach_invocation(a.vm.raw, started, mut handle))?
+    a.awaited.push(handle)
+    future<O>(handle)
+}
+
+fn ActorAttempt.signal<T>(mut a: ActorAttempt, name: str) -> Future<T> needs { Runtime } fails { Error } {
+    a.admit()?
+    let index = a.signals.get(name) ?? 0u32
+    let handle: u32 = 0
+    a.sent(Runtime.er_signal(a.vm.raw, name, index, mut handle))?
+    a.signals.insert(name.clone(), index + 1)
+    a.awaited.push(handle)
+    future<T>(handle)
+}
+
+fn ActorAttempt.complete_signal(mut a: ActorAttempt, invocation_id: str, name: str, failure_code: u32, payload: [u8]) needs { Runtime } fails { Error } {
+    a.sent(Runtime.er_complete_signal(a.vm.raw, invocation_id, name, failure_code, payload))?
+}
+
+/// Waits for Restate itself, which a cancellation doesn't cut short.
+priv fn ActorAttempt.answer(mut a: ActorAttempt, handle: u32) -> Outcome needs { Runtime } fails { Error } {
+    a.await_handle(handle)?
+    a.settled.take_or(handle, Outcome.Void)
+}
+
+// ── The end ─────────────────────────────────────────────────────────────────────────────────
+
+/// Reports the handler's outcome. Fails when the attempt was already over.
+priv fn ActorAttempt.report(mut a: ActorAttempt, got: Result<Vec<u8>, Error>) needs { Runtime } fails { Error } {
+    // A cancellation may have come in while the handler worked.
+    a.drain()?
+    while (a.calls.any { c => c.doomed }) { a.progress()? }
+    match got {
+        .Ok(bytes) => a.sent(Runtime.er_end(a.vm.raw, 0, bytes))?,
+        // Whatever a cancelled handler fails with, the invocation ends as cancelled, and isn't retried.
+        .Err(_) if a.cancelled => a.sent(Runtime.er_end(a.vm.raw, CANCELLED.to_u32(), failure_payload("cancelled", [])))?,
+        .Err(Error.Terminal { code, message, metadata }) => {
+            // Zero would read as success in the shim.
+            let failure = if code == 0u16 { 500u16 } else { code }
+            a.sent(Runtime.er_end(a.vm.raw, failure.to_u32(), failure_payload(message, metadata)))?
+        },
+        .Err(Error.Retryable { message, after_ms }) => {
+            let has_delay: u32 = if after_ms is .Some(_) { 1 } else { 0 }
+            a.sent(Runtime.er_notify_error(a.vm.raw, 500, message, has_delay, after_ms ?? 0))?
+        },
+        // Only an attempt that is over raises it, and `drain` has just seen that this one isn't.
+        .Err(Error.AttemptEnded) => a.sent(Runtime.er_notify_error(a.vm.raw, 500, "the handler failed with `AttemptEnded` of its own accord", 0, 0))?,
+    }
+}
+
+fn ActorAttempt.finish(mut a: ActorAttempt, got: Result<Vec<u8>, Error>) needs { Runtime } { a.report(got) ?? () }
+
+// ── The public contexts ─────────────────────────────────────────────────────────────────────
+
+/// For an actor's handlers, which run one at a time per key.
+///
+/// Every attempt starts from the first line. While the handler waits for Restate, Restate may suspend
+/// the invocation and start it again when there is an answer. While it does anything else, however long,
+/// the attempt is kept alive. Once the attempt is over, everything here fails `.AttemptEnded`.
+pub linear struct ActorContext { priv base: ActorAttempt }
+
+/// For an actor's views, which run beside its handlers and change nothing.
+pub linear struct ViewContext { priv base: ActorAttempt }
+
+// ── ActorContext ────────────────────────────────────────────────────────────────────────────
+
+/// The invocation id, the same in every attempt.
+pub fn ActorContext.invocation_id(ctx: ActorContext) -> str { ctx.base.id.clone() }
+
+pub fn ActorContext.key(ctx: ActorContext) -> str { ctx.base.key.clone() }
+
+/// The number of this attempt, 1 for the first.
+pub fn ActorContext.attempt(ctx: ActorContext) -> u32 { ctx.base.attempt }
+
+pub fn ActorContext.headers(ctx: ActorContext) -> [Header] { ctx.base.headers }
+
+/// The first header called `name`, which is lowercase.
+pub fn ActorContext.header(ctx: ActorContext, name: str) -> Option<str> {
+    for h in ctx.base.headers { if h.name == name { return .Some(h.value.clone()) } }
+    .None
+}
+
+pub fn ActorContext.idempotency_key(ctx: ActorContext) -> Option<str> { ctx.base.idempotency_key.clone() }
+
+pub fn ActorContext.scope(ctx: ActorContext) -> Option<str> { ctx.base.scope.clone() }
+
+pub fn ActorContext.limit_key(ctx: ActorContext) -> Option<str> { ctx.base.limit_key.clone() }
+
+/// Whether the invocation was cancelled. Never waits. Long work should ask now and then, and stops with
+/// `.AttemptEnded` here when the attempt is over.
+///
+/// A cancellation fails whatever call or signal the handler waits for with a `.Terminal` of code 409, or
+/// else the next one it starts. Later ones work, so that it can compensate. Once cancelled, a handler that
+/// fails ends the invocation, whatever it fails with.
+pub fn ActorContext.is_cancelled(mut ctx: ActorContext) -> bool needs { Runtime } fails { Error } { ctx.base.is_cancelled()? }
+
+/// Calls a handler and waits for its response. The next attempt makes the call again: with an idempotency
+/// key it reaches the same invocation, without one it starts another.
+pub fn ActorContext.call<O, D: ReplyDecoder<O> + std.Copy>(mut ctx: ActorContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } {
+    let call = ctx.base.start_call(request)?
+    ctx.base.wait(move call)?
+}
+
+/// Starts a call without waiting, see [[Context.start_call]].
+pub fn ActorContext.start_call<O, D: std.Copy>(mut ctx: ActorContext, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } { ctx.base.start_call(request)? }
+
+/// Waits for `f` and returns its value; a failed operation fails `.Terminal`.
+pub fn ActorContext.wait<T, S, D: ReplyDecoder<T>>(mut ctx: ActorContext, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T, S, D>(move f)? }
+
+/// Waits for an untyped empty result, for example from `ctx.attach<()>(id)`.
+pub fn ActorContext.wait_unit(mut ctx: ActorContext, move f: Future<()>) needs { Runtime } fails { Error } { let _ = ctx.base.consume(f.handle)? }
+
+/// See [[Context.wait_any]].
+pub fn ActorContext.wait_any(mut ctx: ActorContext, handles: [Handle]) -> u64
+    needs { Runtime } fails { Error } requires handles.len() > 0 { ctx.base.wait_any(handles)? }
+
+/// See [[Context.wait_any_ok]].
+pub fn ActorContext.wait_any_ok(mut ctx: ActorContext, handles: [Handle]) -> Option<u64> needs { Runtime } fails { Error } { ctx.base.wait_any_ok(handles)? }
+
+/// See [[Context.wait_all]].
+pub fn ActorContext.wait_all(mut ctx: ActorContext, handles: [Handle]) needs { Runtime } fails { Error } { ctx.base.wait_all(handles)? }
+
+/// See [[Context.wait_all_ok]].
+pub fn ActorContext.wait_all_ok(mut ctx: ActorContext, handles: [Handle]) needs { Runtime } fails { Error } { ctx.base.wait_all_ok(handles)? }
+
+/// The started invocation's id, for [[ActorContext.cancel]] or [[ActorContext.attach]].
+pub fn ActorContext.id_of<H: InvocationHandle>(mut ctx: ActorContext, handle: H) -> str needs { Runtime } fails { Error } { ctx.base.id_of(handle)? }
+
+pub fn ActorContext.cancel(mut ctx: ActorContext, invocation_id: str) needs { Runtime } fails { Error } { ctx.base.cancel(invocation_id)? }
+
+/// The eventual result of an invocation that is already running.
+pub fn ActorContext.attach<O>(mut ctx: ActorContext, invocation_id: str) -> Future<O> needs { Runtime } fails { Error } { ctx.base.attach<O>(encode_id(invocation_id))? }
+
+/// [[ActorContext.attach]] by what started the invocation, see [[Context.attach_target]].
+pub fn ActorContext.attach_target<O>(mut ctx: ActorContext, target: Target) -> Future<O> needs { Runtime } fails { Error } { ctx.base.attach<O>(target.encode_started()?)? }
+
+/// Sends a request without waiting for its response. Every attempt that gets here sends it again, unless
+/// it has an idempotency key.
+pub fn ActorContext.send<O, D>(mut ctx: ActorContext, request: Request<O, D>) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after(request, std.time.Duration { ns: 0 })? }
+
+/// Sends a one-way request for delivery after `delay`. A nonpositive delay sends immediately.
+pub fn ActorContext.send_after<O, D>(mut ctx: ActorContext, request: Request<O, D>, delay: std.time.Duration) -> Invocation needs { Runtime } fails { Error } { ctx.base.send_after(request, delay)? }
+
+/// The next value that this invocation receives under `name`. Restate keeps them in order, and each attempt
+/// starts again from the first.
+pub fn ActorContext.signal<T>(mut ctx: ActorContext, name: str) -> Future<T> needs { Runtime } fails { Error } { ctx.base.signal<T>(name)? }
+
+/// Sends `value` to the invocation's signal called `name`. Every attempt that gets here sends it again.
+pub fn ActorContext.resolve_signal<T: std.Json>(mut ctx: ActorContext, invocation_id: str, name: str, value: T) needs { Runtime } fails { Error } {
+    ctx.base.complete_signal(invocation_id, name, 0, std.json.encode<T>(value))?
+}
+
+/// Fails the signal: whoever waits on it gets a `.Terminal`.
+pub fn ActorContext.reject_signal(mut ctx: ActorContext, invocation_id: str, name: str, reason: str) needs { Runtime } fails { Error } {
+    ctx.base.complete_signal(invocation_id, name, 500, failure_payload(reason, []))?
+}
+
+/// What an earlier attempt of this invocation, or this one, stored under `key`. Only this invocation sees it, and
+/// it goes away when the invocation ends.
+pub fn ActorContext.invocation_state<T: std.Json>(mut ctx: ActorContext, key: str) -> Option<T> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ctx.base.sent(Runtime.er_state_get(ctx.base.vm.raw, key, mut handle))?
+    decode_present<T>(ctx.base.answer(handle)?)?
+}
+
+pub fn ActorContext.invocation_state_keys(mut ctx: ActorContext) -> Vec<str> needs { Runtime } fails { Error } {
+    let handle: u32 = 0
+    ctx.base.sent(Runtime.er_state_keys(ctx.base.vm.raw, mut handle))?
+    match ctx.base.answer(handle)? {
+        .StateKeys { keys } => keys,
+        _ => [],
+    }
+}
+
+pub fn ActorContext.set_invocation_state<T: std.Json>(mut ctx: ActorContext, key: str, value: T) needs { Runtime } fails { Error } {
+    ctx.base.sent(Runtime.er_state_set(ctx.base.vm.raw, key, std.json.encode<T>(value)))?
+}
+
+pub fn ActorContext.clear_invocation_state(mut ctx: ActorContext, key: str) needs { Runtime } fails { Error } {
+    ctx.base.sent(Runtime.er_state_clear(ctx.base.vm.raw, key))?
+}
+
+// ── ViewContext ─────────────────────────────────────────────────────────────────────────────
+
+/// The invocation id, the same in every attempt.
+pub fn ViewContext.invocation_id(ctx: ViewContext) -> str { ctx.base.id.clone() }
+
+pub fn ViewContext.key(ctx: ViewContext) -> str { ctx.base.key.clone() }
+
+/// The number of this attempt, 1 for the first.
+pub fn ViewContext.attempt(ctx: ViewContext) -> u32 { ctx.base.attempt }
+
+pub fn ViewContext.headers(ctx: ViewContext) -> [Header] { ctx.base.headers }
+
+/// The first header called `name`, which is lowercase.
+pub fn ViewContext.header(ctx: ViewContext, name: str) -> Option<str> {
+    for h in ctx.base.headers { if h.name == name { return .Some(h.value.clone()) } }
+    .None
+}
+
+pub fn ViewContext.idempotency_key(ctx: ViewContext) -> Option<str> { ctx.base.idempotency_key.clone() }
+
+pub fn ViewContext.scope(ctx: ViewContext) -> Option<str> { ctx.base.scope.clone() }
+
+pub fn ViewContext.limit_key(ctx: ViewContext) -> Option<str> { ctx.base.limit_key.clone() }
+
+/// Whether the invocation was cancelled. Never waits. Long work should ask now and then, and stops with
+/// `.AttemptEnded` here when the attempt is over.
+///
+/// A cancellation fails whatever call or signal the handler waits for with a `.Terminal` of code 409, or
+/// else the next one it starts. Later ones work, so that it can compensate. Once cancelled, a handler that
+/// fails ends the invocation, whatever it fails with.
+pub fn ViewContext.is_cancelled(mut ctx: ViewContext) -> bool needs { Runtime } fails { Error } { ctx.base.is_cancelled()? }
+
+/// Calls a handler and waits for its response. The next attempt makes the call again: with an idempotency
+/// key it reaches the same invocation, without one it starts another.
+pub fn ViewContext.call<O, D: ReplyDecoder<O> + std.Copy>(mut ctx: ViewContext, request: Request<O, D>) -> O needs { Runtime } fails { Error } {
+    let call = ctx.base.start_call(request)?
+    ctx.base.wait(move call)?
+}
+
+/// Starts a call without waiting, see [[Context.start_call]].
+pub fn ViewContext.start_call<O, D: std.Copy>(mut ctx: ViewContext, request: Request<O, D>) -> Future<O, Invocation, D> needs { Runtime } fails { Error } { ctx.base.start_call(request)? }
+
+/// Waits for `f` and returns its value; a failed operation fails `.Terminal`.
+pub fn ViewContext.wait<T, S, D: ReplyDecoder<T>>(mut ctx: ViewContext, move f: Future<T, S, D>) -> T needs { Runtime } fails { Error } { ctx.base.wait<T, S, D>(move f)? }
+
+/// Waits for an untyped empty result, for example from `ctx.attach<()>(id)`.
+pub fn ViewContext.wait_unit(mut ctx: ViewContext, move f: Future<()>) needs { Runtime } fails { Error } { let _ = ctx.base.consume(f.handle)? }
+
+/// See [[Context.wait_any]].
+pub fn ViewContext.wait_any(mut ctx: ViewContext, handles: [Handle]) -> u64
+    needs { Runtime } fails { Error } requires handles.len() > 0 { ctx.base.wait_any(handles)? }
+
+/// See [[Context.wait_any_ok]].
+pub fn ViewContext.wait_any_ok(mut ctx: ViewContext, handles: [Handle]) -> Option<u64> needs { Runtime } fails { Error } { ctx.base.wait_any_ok(handles)? }
+
+/// See [[Context.wait_all]].
+pub fn ViewContext.wait_all(mut ctx: ViewContext, handles: [Handle]) needs { Runtime } fails { Error } { ctx.base.wait_all(handles)? }
+
+/// See [[Context.wait_all_ok]].
+pub fn ViewContext.wait_all_ok(mut ctx: ViewContext, handles: [Handle]) needs { Runtime } fails { Error } { ctx.base.wait_all_ok(handles)? }
+
+/// The started invocation's id, for [[ViewContext.cancel]] or [[ViewContext.attach]].
+pub fn ViewContext.id_of<H: InvocationHandle>(mut ctx: ViewContext, handle: H) -> str needs { Runtime } fails { Error } { ctx.base.id_of(handle)? }
+
+pub fn ViewContext.cancel(mut ctx: ViewContext, invocation_id: str) needs { Runtime } fails { Error } { ctx.base.cancel(invocation_id)? }
+
+/// The eventual result of an invocation that is already running.
+pub fn ViewContext.attach<O>(mut ctx: ViewContext, invocation_id: str) -> Future<O> needs { Runtime } fails { Error } { ctx.base.attach<O>(encode_id(invocation_id))? }
+
+/// [[ViewContext.attach]] by what started the invocation, see [[Context.attach_target]].
+pub fn ViewContext.attach_target<O>(mut ctx: ViewContext, target: Target) -> Future<O> needs { Runtime } fails { Error } { ctx.base.attach<O>(target.encode_started()?)? }

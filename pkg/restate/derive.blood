@@ -233,6 +233,8 @@ priv fn context_name(k: HandlerKind) -> str {
         .SharedObject => "restate.SharedObjectContext",
         .Run => "restate.WorkflowContext",
         .SharedWorkflow => "restate.SharedWorkflowContext",
+        .Actor => "restate.ActorContext",
+        .View => "restate.ViewContext",
     }
 }
 priv fn invoke_name(k: HandlerKind) -> str {
@@ -242,6 +244,8 @@ priv fn invoke_name(k: HandlerKind) -> str {
         .SharedObject => "invoke_shared_object",
         .Run => "invoke_workflow",
         .SharedWorkflow => "invoke_shared_workflow",
+        .Actor => "invoke_actor",
+        .View => "invoke_view",
     }
 }
 
@@ -251,6 +255,7 @@ priv fn context_kind(s: std.meta.Schema, kind: ServiceKind, op: str, params: [st
         .Service => [.Unkeyed],
         .Object => [.Exclusive, .SharedObject],
         .Workflow => if op == "run" { [.Run] } else { [.SharedWorkflow] },
+        .Actor => [.Actor, .View],
     }
     if params.len() > 0 && std.meta.is_inout(params[0].convention) && node(s, params[0].ty) is std.meta.TyNode.Named { def, .. } {
         for k in allowed { if std.meta.declared_use(s, context_name(k))?.id == def.id { return k } }
@@ -260,6 +265,7 @@ priv fn context_kind(s: std.meta.Schema, kind: ServiceKind, op: str, params: [st
         .Object => "an object handler's first parameter must be `mut ctx: restate.ObjectContext`, or `restate.SharedObjectContext` to run alongside others with read-only state",
         .Workflow => if op == "run" { "`run`'s first parameter must be `mut ctx: restate.WorkflowContext`" }
             else { "a workflow handler other than `run` must take `mut ctx: restate.SharedWorkflowContext` first" },
+        .Actor => "an actor handler's first parameter must be `mut ctx: restate.ActorContext`, or `restate.ViewContext` to run alongside others",
     })
 }
 
@@ -362,8 +368,8 @@ priv fn named(mut b: std.meta.Builder, def: std.meta.Def, move args: Vec<std.met
     std.meta.push_ty(mut b, std.meta.TyNode.Named { def, args })
 }
 
-priv fn kind_code(k: ServiceKind) -> u8 { match k { .Service => 0, .Object => 1, .Workflow => 2 } }
-priv fn handler_code(k: HandlerKind) -> u8 { match k { .Unkeyed => 0, .Exclusive => 1, .SharedObject => 2, .Run => 3, .SharedWorkflow => 4 } }
+priv fn kind_code(k: ServiceKind) -> u8 { match k { .Service => 0, .Object => 1, .Workflow => 2, .Actor => 3 } }
+priv fn handler_code(k: HandlerKind) -> u8 { match k { .Unkeyed => 0, .Exclusive => 1, .SharedObject => 2, .Run => 3, .SharedWorkflow => 4, .Actor => 5, .View => 6 } }
 
 /// Calls that apply `settings` to what was described last.
 priv fn push_settings(s: std.meta.Schema, mut b: std.meta.Builder, mut stmts: Vec<std.meta.Expr>, settings: [Setting]) fails { std.meta.Refused } {
@@ -397,7 +403,7 @@ priv fn bind_layer(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan) -> std.
     let describe = block(mut b, move stmts, unit)
 
     let ops: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "describe", overflow: .Default, body: describe }]
-    for k in [HandlerKind.Unkeyed, .Exclusive, .SharedObject, .Run, .SharedWorkflow] {
+    for k in [HandlerKind.Unkeyed, .Exclusive, .SharedObject, .Run, .SharedWorkflow, .Actor, .View] {
         ops.push(std.meta.ImplFn { name: invoke_name(k), overflow: .Default, body: invoke_body(s, mut b, p, k)? })
     }
     std.meta.Item.Layer {

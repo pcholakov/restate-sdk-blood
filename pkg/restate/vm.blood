@@ -124,7 +124,11 @@ fn Vm.is_completed(vm: Vm, handle: u32) -> bool needs { Runtime } fails { Error 
 /// and reports it as pending from then on.
 fn Vm.take(vm: Vm, handle: u32) -> Option<Outcome> needs { Runtime } fails { Error } {
     ok(Runtime.take_notification(vm.raw, handle))?
-    let bytes = vm.scratch()
+    read_outcome(vm.scratch())
+}
+
+/// Reads what `put_value` in `core/src/lib.rs` wrote.
+fn read_outcome(bytes: [u8]) -> Option<Outcome> {
     let r = std.bytes.Reader.new(bytes)
     match read_u8(mut r) {
         0 => .None,

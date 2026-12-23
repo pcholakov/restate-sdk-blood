@@ -17,6 +17,14 @@ KEY = ["let _ = ctx.key()"]
 READS = ['let _ = ctx.get<i64>("k")?', "let _ = ctx.state_keys()?"]
 WRITES = ['ctx.set<i64>("k", 1)?', 'ctx.clear("k")?', "ctx.clear_all()?"]
 PROMISES = ['let _ = ctx.promise<i64>("p")?', 'let _ = ctx.peek_promise<i64>("p")?', 'ctx.resolve_promise<i64>("p", 1)?', 'ctx.reject_promise("p", "no")?']
+SENDS = ['let _ = ctx.send_after(Probe.Request.ping(), std.time.seconds(1))?']
+SIGNALS = ['let _ = ctx.signal<i64>("s")?', 'ctx.resolve_signal<i64>("inv_1", "s", 1)?', 'ctx.reject_signal("inv_1", "s", "no")?']
+OWN_STATE = ['let _ = ctx.invocation_state<i64>("k")?', 'let _ = ctx.invocation_state_keys()?', 'ctx.set_invocation_state<i64>("k", 1)?', 'ctx.clear_invocation_state("k")?']
+CALLS = ["ctx.call(Probe.Request.ping())?", 'ctx.cancel("inv_1")?', "let _ = ctx.is_cancelled()?"]
+ACTORS = {
+    "ActorContext": KEY + CALLS + SENDS + SIGNALS + OWN_STATE,
+    "ViewContext": KEY + CALLS,
+}
 OFFERS = {
     "ObjectContext": KEY + READS + WRITES,
     "SharedObjectContext": KEY + READS,
@@ -35,6 +43,10 @@ def calls():
             yield context, statement, statement in offers
             if statement not in KEY:
                 yield context, statement.replace("ctx.", "ctx.base."), False
+    # An actor keeps nothing in Restate but the state of an invocation, and a view changes nothing.
+    for context, offers in ACTORS.items():
+        for statement in KEY + CALLS + SENDS + SIGNALS + OWN_STATE + READS + WRITES + PROMISES:
+            yield context, statement, statement in offers
 
 
 def service(derive, *handlers):
@@ -146,7 +158,7 @@ def main():
         for i, (context, statement, _) in enumerate(cases)
     )
     with ThreadPoolExecutor(3) as pool:
-        (_, out), *services = pool.map(check, [functions] + [source for source, _ in SERVICES])
+        (_, out), *services = pool.map(check, [PROBE + functions] + [source for source, _ in SERVICES])
 
     failed = 0
     refused = {int(i): why for why, i in re.findall(r"rejected (\w+): .*\(app\.f(\d+)\)", out)}

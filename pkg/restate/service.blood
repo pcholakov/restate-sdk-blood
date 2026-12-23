@@ -2,7 +2,7 @@
 namespace restate
 
 @derive(Copy, Eq, Show)
-pub enum ServiceKind { Service, Object, Workflow }
+pub enum ServiceKind { Service, Object, Workflow, Actor }
 
 /// What a handler may do, which its context type says.
 @derive(Copy, Eq, Show)
@@ -17,6 +17,10 @@ pub enum HandlerKind {
     Run,
     /// [[SharedWorkflowContext]]: a workflow's other handlers, with read-only state.
     SharedWorkflow,
+    /// [[ActorContext]]: one call at a time per key, and nothing replayed.
+    Actor,
+    /// [[ViewContext]]: any number at once, beside an actor's handlers.
+    View,
 }
 
 /// What `@restate.options` and `@restate.retry` set, in milliseconds. A handler without a setting has
@@ -80,6 +84,8 @@ pub shareable service Dispatch {
     fn invoke_shared_object(service: str, handler: str, mut ctx: SharedObjectContext, input: [u8]) -> Vec<u8> fails { Error };
     fn invoke_workflow(service: str, handler: str, mut ctx: WorkflowContext, input: [u8]) -> Vec<u8> fails { Error };
     fn invoke_shared_workflow(service: str, handler: str, mut ctx: SharedWorkflowContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_actor(service: str, handler: str, mut ctx: ActorContext, input: [u8]) -> Vec<u8> fails { Error };
+    fn invoke_view(service: str, handler: str, mut ctx: ViewContext, input: [u8]) -> Vec<u8> fails { Error };
 }
 
 priv fn no_handler(service: str, handler: str) -> Error {
@@ -94,6 +100,8 @@ pub layer restate.Dispatch.None: Dispatch {
     fn invoke_shared_object(service: str, handler: str, mut _ctx: SharedObjectContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
     fn invoke_workflow(service: str, handler: str, mut _ctx: WorkflowContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
     fn invoke_shared_workflow(service: str, handler: str, mut _ctx: SharedWorkflowContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_actor(service: str, handler: str, mut _ctx: ActorContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
+    fn invoke_view(service: str, handler: str, mut _ctx: ViewContext, _input: [u8]) -> Vec<u8> fails { Error } { fail no_handler(service, handler) }
 }
 
 // ── Discovery ───────────────────────────────────────────────────────────────────────────────
@@ -114,6 +122,7 @@ priv struct HandlerJson {
     @std.Json(omit_empty: true) documentation: str = "",
     input: PayloadJson,
     output: PayloadJson,
+    @std.Json(rename: "protocolFamily", omit_empty: true) protocol_family: str = "",
     @std.Json(flatten: true) settings: Settings,
 }
 
@@ -127,41 +136,74 @@ priv struct ServiceJson {
 }
 
 @derive(std.Json)
+priv struct VersionsJson {
+    @std.Json(rename: "minVersion") min_version: u32,
+    @std.Json(rename: "maxVersion") max_version: u32,
+}
+
+@derive(std.Json)
 priv struct ManifestJson {
     @std.Json(rename: "protocolMode") protocol_mode: str,
-    @std.Json(rename: "minProtocolVersion") min_version: u32,
-    @std.Json(rename: "maxProtocolVersion") max_version: u32,
+    /// Absent when every handler is an actor's.
+    @std.Json(rename: "minProtocolVersion", omit_empty: true) min_version: Option<u32>,
+    @std.Json(rename: "maxProtocolVersion", omit_empty: true) max_version: Option<u32>,
+    @std.Json(rename: "explicitRecoveryProtocol", omit_empty: true) explicit_recovery: Option<VersionsJson>,
     services: Vec<ServiceJson>,
 }
 
 priv fn handler_json(h: HandlerDef) -> HandlerJson {
     HandlerJson {
         name: h.name.clone(),
-        ty: match h.kind { .Unkeyed => "", .Exclusive => "EXCLUSIVE", .Run => "WORKFLOW", .SharedObject | .SharedWorkflow => "SHARED" },
+        ty: match h.kind { .Unkeyed => "", .Exclusive => "EXCLUSIVE", .Run => "WORKFLOW", .SharedObject | .SharedWorkflow => "SHARED", .Actor => "EXCLUSIVE", .View => "SHARED" },
         documentation: h.doc.clone(),
         input: if h.takes_input { PayloadJson { required: .Some(true), content_type: JSON } } else { PayloadJson {} },
         output: if h.returns_output { PayloadJson { content_type: JSON } } else { PayloadJson {} },
+        protocol_family: if h.kind.is_actor() { "EXPLICIT_RECOVERY" } else { "" },
         settings: h.settings.clone(),
     }
 }
 
-fn manifest(services: [ServiceDef], min_version: u32, max_version: u32) -> str {
+/// The versions of a protocol that this SDK speaks.
+@derive(Copy)
+struct Versions { min: u32, max: u32 }
+
+fn HandlerKind.is_actor(k: HandlerKind) -> bool { k == .Actor || k == .View }
+
+priv fn serves(services: [ServiceDef], actors: bool) -> bool {
+    for s in services { for h in s.handlers { if h.kind.is_actor() == actors { return true } } }
+    false
+}
+
+/// The inactivity timeout of an actor that doesn't set one, which is Restate's own default. The manifest always
+/// says it, whatever the server is configured with, because it decides how often to send a heartbeat.
+const ACTOR_INACTIVITY_MS: u64 = 60_000
+
+/// `replay` is the protocol of ordinary handlers, `recovery` that of actors.
+fn manifest(services: [ServiceDef], replay: Versions, recovery: Versions) -> str {
     let out: Vec<ServiceJson> = []
     for s in services {
         out.push(ServiceJson {
             name: s.name.clone(),
-            ty: match s.kind { .Service => "SERVICE", .Object => "VIRTUAL_OBJECT", .Workflow => "WORKFLOW" },
+            ty: match s.kind { .Service => "SERVICE", .Object | .Actor => "VIRTUAL_OBJECT", .Workflow => "WORKFLOW" },
             documentation: s.doc.clone(),
-            settings: s.settings.clone(),
+            settings: if s.kind == .Actor { Settings { inactivity_timeout: .Some(s.settings.inactivity_timeout ?? ACTOR_INACTIVITY_MS), ..s.settings.clone() } } else { s.settings.clone() },
             handlers: [handler_json(h) for h in s.handlers],
         })
     }
-    std.json.encode(ManifestJson { protocol_mode: "BIDI_STREAM", min_version, max_version, services: out })
+    let actors = serves(services, true)
+    let others = !actors || serves(services, false)
+    std.json.encode(ManifestJson {
+        protocol_mode: "BIDI_STREAM",
+        min_version: if others { .Some(replay.min) } else { .None },
+        max_version: if others { .Some(replay.max) } else { .None },
+        explicit_recovery: if actors { .Some(VersionsJson { min_version: recovery.min, max_version: recovery.max }) } else { .None },
+        services: out,
+    })
 }
 
 /// The oldest manifest version that can say everything about `services`.
 fn oldest_manifest_version(services: [ServiceDef]) -> u32 {
-    let version: u32 = 2
+    let version: u32 = if serves(services, true) { ACTOR_MANIFEST } else { 2 }
     for s in services {
         version = std.num.max<u32>(version, s.settings.manifest_version())
         for h in s.handlers { version = std.num.max<u32>(version, h.settings.manifest_version()) }
@@ -169,11 +211,16 @@ fn oldest_manifest_version(services: [ServiceDef]) -> u32 {
     version
 }
 
+/// The manifest version that has a place for actors.
+const ACTOR_MANIFEST: u32 = 6
+
 fn manifest_type(version: u32) -> str { "${MANIFEST_PREFIX}${version}+json" }
 
-/// The newest manifest version both sides know, or `.None` when `accept` names none of ours.
-fn manifest_version(accept: str) -> Option<u32> {
-    if accept.is_empty() || accept.contains("*/*") { return .Some(4) }
-    for v in [4u32, 3, 2] { if accept.contains(manifest_type(v)) { return .Some(v) } }
+/// The newest manifest version both sides know, or `.None` when `accept` names none of ours. `oldest` is
+/// what [[oldest_manifest_version]] says.
+fn manifest_version(accept: str, oldest: u32) -> Option<u32> {
+    let known: Vec<u32> = if oldest == ACTOR_MANIFEST { [ACTOR_MANIFEST, 4, 3, 2] } else { [4, 3, 2] }
+    if accept.is_empty() || accept.contains("*/*") { return .Some(known[0]) }
+    for v in known { if accept.contains(manifest_type(v)) { return .Some(v) } }
     .None
 }

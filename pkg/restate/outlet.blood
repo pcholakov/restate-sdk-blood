@@ -13,6 +13,8 @@ struct Outbound { stream: u32, body: OutboundBody }
 
 enum OutboundBody {
     Data { bytes: Vec<u8> },
+    /// An actor's state machine has something to send. The connection takes it out itself.
+    Flush,
     /// The attempt took in `n` more bytes of its request, so the peer may send as many again.
     Took { n: u64 },
     /// The response is complete.

@@ -321,19 +321,26 @@ cargo test --manifest-path core/Cargo.toml    # the C interface
 python3 scripts/forward.py --check             # generated context methods
 blood test pkg/restate                        # manifest, names, derive
 ./scripts/refused.py                          # code that must not compile
-blood build e2e -o target/e2e && ./scripts/e2e.py
+blood build e2e -o target/e2e
+blood build e2e_actors -o target/e2e_actors
+./scripts/e2e.py
 ./scripts/e2e.py --experimental               # again with protocol 7, plus scopes
+./scripts/actors.py                           # needs another restate-server, see below
 ```
 
 CI runs these tests on Linux x86-64. It also builds both examples twice, first with their published dependencies and then with the SDK from this checkout.
 
 `scripts/e2e.py` starts its own `restate-server` on free ports in a temporary directory and takes about 20 seconds. It also needs Python 3, `curl` and an `openssl` with Ed25519. It suspends invocations after 300 ms so that most cases also go through replay, and it stops and kills the endpoint with calls in flight.
 
+`scripts/actors.py` covers actors, which are unfinished and have no derive yet. They use Restate's explicit recovery protocol, which only the `restate-server` in the image `ghcr.io/restatedev/restate:1.8.2-actors` speaks so far. Put that one first on your `PATH`.
+
 ## How it fits together
 
 `core/` compiles to a static library. It keeps each invocation's state machine behind a `u64` handle and does no I/O.
 
 In `pkg/restate`, `crew.blood` shares the process's threads out. `server.blood` gives each connection one, which owns the socket. It also takes requests in, so an attempt gets a thread only once it can run. The attempt then talks to its connection through channels. `context.blood` holds the durable calls, and `keyed.blood` the contexts of objects and workflows. `ingress.blood` is the client for programs outside Restate. A call that has to wait blocks its thread until Restate answers, or until either side suspends the attempt, so handlers read as straight-line code.
+
+An actor's attempt has no journal. In `actor_link.blood` its connection feeds the state machine and sends what comes out, so that Restate gets an answer however busy the handler is. In `actor.blood` the handler's thread makes calls and takes their results.
 
 After changing the public methods of `Context` in `context.blood`, run `python3 scripts/forward.py` to regenerate `forward.blood`. The generated methods delegate to the same context and keep state and promise access specific to each handler kind.
 
