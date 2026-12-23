@@ -7,6 +7,7 @@
 //! - Variable-size results also land in the scratch buffer, which stays valid until the next call
 //!   on the same VM. Read it with [`rsb_scratch_len`] and [`rsb_scratch_copy`].
 
+mod actor;
 mod wire;
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -80,16 +81,19 @@ impl Handle {
             Ok(Err(Failure::Argument)) => self.fail(ERR_ARGUMENT, 500, "malformed SDK argument"),
             Err(panic) => {
                 self.vm = None;
-                let message = panic
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| panic.downcast_ref::<&str>().copied())
-                    .unwrap_or("unknown panic");
-                let message = format!("shared core panicked: {message}");
-                self.fail(ERR_PANIC, 500, &message)
+                self.fail(ERR_PANIC, 500, &panic_message(panic))
             }
         }
     }
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("unknown panic");
+    format!("shared core panicked: {message}")
 }
 
 /// # Safety
