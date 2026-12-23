@@ -1,0 +1,7 @@
+Package {
+    name: "e2e_actors"
+    entry: "e2e_actors.main"
+    deps: [
+        Dep { name: "restate", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

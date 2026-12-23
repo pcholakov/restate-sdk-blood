@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs e2e/main.blood against a real restate-server (found on PATH) in a temporary directory.
 
-Builds nothing: run scripts/build-core.sh and `blood build e2e -o target/e2e` first.
+Builds nothing: run scripts/build-core.sh, `blood build e2e -o target/e2e` and
+`blood build e2e_actors -o target/e2e_actors` first.
 Usage: scripts/e2e.py [--experimental] [case ...]
 
 With --experimental the server runs service protocol 7 and scoped calls, which it leaves off by default.
@@ -380,6 +381,17 @@ def case_unfinished_requests():
             p.close()
 
 
+def case_actors_are_refused():
+    """A server without the explicit recovery protocol doesn't take an actor, and says why."""
+    port = free_ports(1)[0]
+    actors = start_sdk(port, ROOT / "target" / "e2e_actors")
+    try:
+        status, got = http(ADMIN, "deployments", {"uri": f"http://127.0.0.1:{port}"})
+        assert status >= 400 and "needs a Restate server with actors" in str(got), (status, got)
+    finally:
+        stop(actors)
+
+
 def case_identity():
     """With an identity key, the endpoint serves this server's signed requests and nobody else's."""
     log = (TMP / "server.log").read_text()
@@ -427,8 +439,8 @@ def wait_port(port, proc):
     raise AssertionError(f"nothing listens on {port}")
 
 
-def start_sdk(port, **env):
-    p = subprocess.Popen([str(BINARY)], env={**os.environ, "PORT": str(port), **env})
+def start_sdk(port, binary=BINARY, **env):
+    p = subprocess.Popen([str(binary)], env={**os.environ, "PORT": str(port), **env})
     wait_port(port, p)
     return p
 
@@ -507,4 +519,5 @@ def main():
     sys.exit(bool(failed))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,288 @@
+/// The actor that `scripts/actors.py` drives, on its own and against a Restate server that has actors.
+///
+/// Its layer is written by hand until there is an `@derive(restate.Actor)`.
+namespace e2e_actors
+
+/// Things to call, which aren't actors.
+@derive(restate.Service)
+pub shareable service Helper {
+    /// Fails instead if `ms` is negative.
+    fn nap(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error };
+    fn note(mut ctx: restate.Context, line: Line) fails { restate.Error };
+    fn log(mut ctx: restate.Context, key: str) -> Vec<str> fails { restate.Error };
+}
+
+@derive(std.Json)
+pub struct Line { key: str, text: str }
+
+/// What handlers saw, by key, outside of Restate.
+pub shareable service Log {
+    fn add(key: str, text: str);
+    fn read(key: str) -> Vec<str>;
+}
+
+layer Log.Live(move lines: std.sync.Mutex<std.Map<str, Vec<str>>>): Log {
+    fn add(key: str, text: str) {
+        lines.with { mut m =>
+            let known = m.get(key) ?? []
+            known.push(text.clone())
+            m.insert(key.clone(), known)
+        }
+    }
+    fn read(key: str) -> Vec<str> { lines.with { mut m => m.get(key) ?? [] } }
+}
+
+layer Helper.Live: Helper needs { restate.Runtime, Log } {
+    fn nap(mut ctx: restate.Context, ms: i64) -> str fails { restate.Error } {
+        if ms < 0 { fail restate.Error.terminal("no nap of $ms") }
+        ctx.sleep(std.time.millis(ms))?
+        "napped $ms"
+    }
+    fn note(mut _ctx: restate.Context, line: Line) fails { restate.Error } { Log.add(line.key, line.text) }
+    fn log(mut _ctx: restate.Context, key: str) -> Vec<str> fails { restate.Error } { Log.read(key) }
+}
+
+// ── The actor ───────────────────────────────────────────────────────────────────────────────
+
+/// Two calls, waited for in the order they were made.
+fn two_calls(mut ctx: restate.ActorContext, naps: Vec<i64>) -> str needs { restate.Runtime } fails { restate.Error } {
+    let first = ctx.start_call(Helper.Request.nap(naps[0]))?
+    let second = ctx.start_call(Helper.Request.nap(naps[1]))?
+    let a = ctx.wait(move first)?
+    let b = ctx.wait(move second)?
+    "$a, $b"
+}
+
+/// Works for `ms` without a look at Restate, then sends a note.
+fn work(mut ctx: restate.ActorContext, ms: i64) -> u32 needs { restate.Runtime, Log, std.sys.Clock } fails { restate.Error } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    let line = Line { key: ctx.key(), text: "sent by ${ctx.attempt()}" }
+    let sent = try { ctx.send(Helper.Request.note(line))? }
+    Log.add(ctx.key(), "${ctx.attempt()} ${how(sent is .Ok(_))}")
+    ctx.attempt()
+}
+
+fn how(ok: bool) -> str { if ok { "in time" } else { "too late" } }
+
+/// Makes a call, and works for `ms` before it waits for the answer.
+fn call_then_work(mut ctx: restate.ActorContext, ms: i64) -> str needs { restate.Runtime, std.sys.Clock } fails { restate.Error } {
+    let call = ctx.start_call(Helper.Request.nap(1))?
+    std.sys.Clock.sleep(std.time.millis(ms))
+    ctx.wait(move call)?
+}
+
+/// Sends one note after the other until it no longer may.
+fn chatter(mut ctx: restate.ActorContext) -> str needs { restate.Runtime, Log, std.sys.Clock } fails { restate.Error } {
+    let sent: u64 = 0
+    while (try { ctx.send(Helper.Request.note(Line { key: "chatter", text: "" }))? }) is .Ok(_) {
+        sent += 1
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000 })
+    }
+    Log.add(ctx.key(), "stopped after $sent")
+    fail restate.Error.AttemptEnded
+}
+
+/// Makes the calls again in every attempt, but reaches the same invocations.
+fn keyed_calls(mut ctx: restate.ActorContext, naps: Vec<i64>) -> Vec<str> needs { restate.Runtime, Log } fails { restate.Error } {
+    Log.add(ctx.key(), "start")
+    let calls: Vec<restate.Future<str, restate.Invocation>> = Vec.new_linear()
+    let handles: Vec<restate.Handle> = []
+    for i in 0..naps.len() {
+        let call = ctx.start_call(Helper.Request.nap(naps[i]).with_idempotency_key("${ctx.invocation_id()}-$i"))?
+        handles.push(call.handle())
+        calls.push_linear(move call)
+    }
+    ctx.wait_all(handles)?
+    let done: Vec<str> = []
+    for c in move calls { done.push(ctx.wait(move c)?) }
+    done
+}
+
+/// Calls an actor of the next key, down to `depth` 0.
+fn nest(mut ctx: restate.ActorContext, depth: i64) -> i64 needs { restate.Runtime } fails { restate.Error } {
+    if depth == 0 { return 0 }
+    let target = restate.Target.object("Probe", "${ctx.key()}.$depth", "nest").with_idempotency_key(ctx.invocation_id())
+    ctx.call(restate.Request.json<i64, i64>(target, depth - 1))? + 1
+}
+
+/// Says how a call or a wait went.
+fn told(got: Result<str, restate.Error>) -> str {
+    match got {
+        .Ok(text) => text.clone(),
+        .Err(restate.Error.Terminal { code, message, .. }) => "$code $message",
+        .Err(restate.Error.Retryable { .. }) => "retryable",
+        .Err(restate.Error.AttemptEnded) => "ended",
+    }
+}
+
+/// What a test wants a handler to do around a cancellation.
+@derive(std.Json)
+pub struct Plan {
+    /// Work this long before the call.
+    work_ms: i64,
+    /// How long the callee naps, with the same key in every attempt if `keyed`.
+    nap_ms: i64,
+    keyed: bool,
+    /// How to end: `return`, `retry` or `terminal`.
+    end: str,
+}
+
+fn cancelled(mut ctx: restate.ActorContext, plan: Plan) -> str needs { restate.Runtime, Log, std.sys.Clock } fails { restate.Error } {
+    let key = ctx.key()
+    Log.add(key, "start ${ctx.is_cancelled()?}")
+    std.sys.Clock.sleep(std.time.millis(plan.work_ms))
+    let request = Helper.Request.nap(plan.nap_ms)
+    if plan.keyed { request = request.with_idempotency_key(ctx.invocation_id()) }
+    Log.add(key, told(try { ctx.call(request)? }))
+    // Everything works again, to compensate.
+    let sent = ctx.send(Helper.Request.note(Line { key: key.clone(), text: "noted" }))?
+    let _ = ctx.id_of(sent)?
+    Log.add(key, told(try { ctx.call(Helper.Request.nap(1))? }))
+    Log.add(key, "end ${ctx.is_cancelled()?}")
+    match plan.end {
+        "retry" => fail restate.Error.retryable("again"),
+        "terminal" => fail restate.Error.terminal("no good"),
+        _ => "compensated",
+    }
+}
+
+/// Sends once with an idempotency key and once without, in each of two attempts. The state of the first
+/// attempt is there in the second.
+fn twice(mut ctx: restate.ActorContext) -> Vec<str> needs { restate.Runtime } fails { restate.Error } {
+    let (key, id) = (ctx.key(), ctx.invocation_id())
+    let _ = ctx.send(Helper.Request.note(Line { key: key.clone(), text: "plain" }))?
+    let _ = ctx.send(Helper.Request.note(Line { key: key.clone(), text: "keyed" }).with_idempotency_key(id))?
+    let seen = ctx.invocation_state<str>("seen")? ?? "nothing"
+    if ctx.attempt() == 1 {
+        ctx.set_invocation_state("seen", "the first attempt")?
+        ctx.set_invocation_state("gone", 1i64)?
+        ctx.clear_invocation_state("gone")?
+        // The answer says that Restate has it all.
+        let _ = ctx.invocation_state_keys()?
+        fail restate.Error.retryable("again")
+    }
+    let out: Vec<str> = [seen]
+    for k in ctx.invocation_state_keys()? { out.push(k.clone()) }
+    out
+}
+
+fn send_later(mut ctx: restate.ActorContext, ms: i64) needs { restate.Runtime } fails { restate.Error } {
+    let _ = ctx.send_after(Helper.Request.note(Line { key: ctx.key(), text: "later" }), std.time.millis(ms))?
+}
+
+/// Reads three signals, slowly enough to be suspended in between.
+fn listen(mut ctx: restate.ActorContext) -> Vec<str> needs { restate.Runtime, Log } fails { restate.Error } {
+    Log.add(ctx.key(), ctx.invocation_id())
+    let out: Vec<str> = []
+    for _ in 0..3 {
+        let next = ctx.signal<str>("news")?
+        out.push(told(try { ctx.wait(move next)? }))
+    }
+    out
+}
+
+/// Sends to the signal of `id`: `value`, or a failure without one.
+@derive(std.Json)
+pub struct News { id: str, value: Option<str> }
+
+fn tell(mut ctx: restate.ActorContext, news: News) needs { restate.Runtime } fails { restate.Error } {
+    match news.value {
+        .Some(value) => ctx.resolve_signal(news.id, "news", value)?,
+        .None => ctx.reject_signal(news.id, "news", "no news")?,
+    }
+}
+
+/// Cancels a call by its invocation id, and attaches to what is left of it.
+fn cancels(mut ctx: restate.ActorContext) -> str needs { restate.Runtime } fails { restate.Error } {
+    let sent = ctx.send(Helper.Request.nap(60_000))?
+    let id = ctx.id_of(sent)?
+    ctx.cancel(id)?
+    let rest = ctx.attach<str>(id)?
+    told(try { ctx.wait(move rest)? })
+}
+
+/// The first of two calls to come back, and the first that doesn't fail.
+fn race(mut ctx: restate.ActorContext) -> Vec<u64> needs { restate.Runtime } fails { restate.Error } {
+    let slow = ctx.start_call(Helper.Request.nap(300))?
+    let bad = ctx.start_call(Helper.Request.nap(-1))?
+    let handles = [slow.handle(), bad.handle()]
+    [ctx.wait_any(handles)?, ctx.wait_any_ok(handles)? ?? 9]
+}
+
+/// A view calls others too.
+fn ask(mut ctx: restate.ViewContext, naps: i64) -> str needs { restate.Runtime } fails { restate.Error } { told(try { ctx.call(Helper.Request.nap(naps))? }) }
+
+fn fails(mut _ctx: restate.ActorContext) -> () fails { restate.Error } {
+    fail restate.Error.Terminal { code: 418u16, message: "I'm a teapot", metadata: [("by", "ann")] }
+}
+
+fn in<T: std.Json>(input: [u8]) -> T fails { restate.Error } { restate.derived.input<T>(input)? }
+fn out<T: std.Json>(value: T) -> Vec<u8> { restate.derived.output<T>(value) }
+
+layer Probe.Bind: restate.Dispatch needs { restate.Dispatch, restate.Runtime, Log, std.sys.Clock } {
+    fn describe(mut out: Vec<restate.ServiceDef>) {
+        restate.Dispatch.describe(mut out)
+        let brisk = restate.Settings { inactivity_timeout: .Some(600) }
+        out.push(restate.ServiceDef {
+            name: "Probe", kind: .Actor, settings: brisk,
+            handlers: [
+                restate.HandlerDef { name: "two_calls", kind: .Actor },
+                restate.HandlerDef { name: "work", kind: .Actor },
+                restate.HandlerDef { name: "call_then_work", kind: .Actor },
+                restate.HandlerDef { name: "chatter", kind: .Actor, takes_input: false },
+                restate.HandlerDef { name: "keyed_calls", kind: .Actor },
+                restate.HandlerDef { name: "nest", kind: .Actor },
+                restate.HandlerDef { name: "cancelled", kind: .Actor },
+                restate.HandlerDef { name: "twice", kind: .Actor, takes_input: false },
+                restate.HandlerDef { name: "send_later", kind: .Actor },
+                restate.HandlerDef { name: "listen", kind: .Actor, takes_input: false },
+                restate.HandlerDef { name: "tell", kind: .Actor },
+                restate.HandlerDef { name: "cancels", kind: .Actor, takes_input: false },
+                restate.HandlerDef { name: "race", kind: .Actor, takes_input: false },
+                restate.HandlerDef { name: "fails", kind: .Actor, takes_input: false },
+                restate.HandlerDef { name: "ask", kind: .View },
+                restate.HandlerDef { name: "log", kind: .View, takes_input: false },
+            ],
+        })
+    }
+    fn invoke(service: str, handler: str, mut ctx: restate.Context, input: [u8]) -> Vec<u8> fails { restate.Error } { restate.Dispatch.invoke(service, handler, mut ctx, input)? }
+    fn invoke_object(service: str, handler: str, mut ctx: restate.ObjectContext, input: [u8]) -> Vec<u8> fails { restate.Error } { restate.Dispatch.invoke_object(service, handler, mut ctx, input)? }
+    fn invoke_shared_object(service: str, handler: str, mut ctx: restate.SharedObjectContext, input: [u8]) -> Vec<u8> fails { restate.Error } { restate.Dispatch.invoke_shared_object(service, handler, mut ctx, input)? }
+    fn invoke_workflow(service: str, handler: str, mut ctx: restate.WorkflowContext, input: [u8]) -> Vec<u8> fails { restate.Error } { restate.Dispatch.invoke_workflow(service, handler, mut ctx, input)? }
+    fn invoke_shared_workflow(service: str, handler: str, mut ctx: restate.SharedWorkflowContext, input: [u8]) -> Vec<u8> fails { restate.Error } { restate.Dispatch.invoke_shared_workflow(service, handler, mut ctx, input)? }
+    fn invoke_actor(_service: str, handler: str, mut ctx: restate.ActorContext, input: [u8]) -> Vec<u8> fails { restate.Error } {
+        match handler {
+            "two_calls" => out(two_calls(mut ctx, in<Vec<i64>>(input)?)?),
+            "work" => out(work(mut ctx, in<i64>(input)?)?),
+            "call_then_work" => out(call_then_work(mut ctx, in<i64>(input)?)?),
+            "keyed_calls" => out(keyed_calls(mut ctx, in<Vec<i64>>(input)?)?),
+            "nest" => out(nest(mut ctx, in<i64>(input)?)?),
+            "cancelled" => out(cancelled(mut ctx, in<Plan>(input)?)?),
+            "twice" => out(twice(mut ctx)?),
+            "send_later" => { send_later(mut ctx, in<i64>(input)?)?; [] },
+            "listen" => out(listen(mut ctx)?),
+            "tell" => { tell(mut ctx, in<News>(input)?)?; [] },
+            "cancels" => out(cancels(mut ctx)?),
+            "race" => out(race(mut ctx)?),
+            "fails" => { fails(mut ctx)?; [] },
+            _ => out(chatter(mut ctx)?),
+        }
+    }
+    fn invoke_view(_service: str, handler: str, mut ctx: restate.ViewContext, input: [u8]) -> Vec<u8> fails { restate.Error } {
+        if handler == "ask" { out(ask(mut ctx, in<i64>(input)?)?) } else { out(Log.read(ctx.key())) }
+    }
+}
+
+fn options() -> restate.Options needs { std.sys.Env } {
+    restate.Options.port((std.text.parse_u64(std.sys.Env.var_non_empty("PORT") ?? "9080") ?? 9080).to_u16())
+}
+
+fn main() fails { std.sys.IoError } {
+    let lines = std.sync.Mutex.new(std.Map<str, Vec<str>>.new())
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, restate.Core, restate.Runtime.Native, restate.Dispatch.None,
+        Log.Live(move lines), Helper.Live, Helper.Bind, Probe.Bind,
+    } {
+        restate.serve(options())?
+    }
+}

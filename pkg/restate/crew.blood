@@ -1,11 +1,16 @@
 /// The threads every connection and attempt share. Blood's pool has a few hundred at most, so an
 /// attempt that waits gives its thread up as soon as another connection or attempt needs one.
+///
+/// An actor's attempt keeps its thread instead, until Restate suspends it for inactivity: sent away early it
+/// would start over at once, and repeat its calls. So only some of the threads are for actors, and further
+/// ones stand in line.
 namespace restate
 
 /// What a thread of the crew does next. A connection keeps its thread until it closes.
 linear enum Duty {
     Connection { fd: std.os.Fd, crew: Crew },
     Attempt { start: Start },
+    Actor { start: ActorStart },
 }
 
 /// An attempt that waits for Restate, and so could suspend instead.
@@ -25,12 +30,19 @@ linear struct Roster {
     leaving: u64 = 0,
     tickets: u64 = 0,
     parked: Vec<Parked>,
+    /// How many actors may have a thread, or a duty that is queued for one.
+    actor_limit: u64,
+    /// How many of `active` are actors.
+    actors: u64 = 0,
+    /// The actors after those, the first to go in front.
+    line: Vec<ActorStart>,
 }
 
-/// Leaves an eighth of the pool to tasks that handlers fork themselves.
+/// Leaves an eighth of the pool to tasks that handlers fork themselves. Connections get at most half of the
+/// rest and actors three eighths, so that other handlers always have some.
 fn Roster.new(pool: u64) -> Roster {
     let limit = std.num.max<u64>(pool - pool / 8, 2)
-    Roster { limit, parked: Vec.new_linear<Parked>() }
+    Roster { limit, parked: Vec.new_linear<Parked>(), actor_limit: std.num.max<u64>(limit * 3 / 8, 1), line: Vec.new_linear<ActorStart>() }
 }
 
 /// Whether a queued duty has no thread to look forward to.
@@ -57,6 +69,27 @@ fn Roster.enter_connection(mut r: Roster) -> bool {
     r.enter()
     true
 }
+
+/// Counts an actor in and hands it back to be queued, or puts it in line.
+fn Roster.enter_actor(mut r: Roster, move start: ActorStart) -> Option<ActorStart> {
+    if r.actors >= r.actor_limit {
+        r.line.push_linear(move start)
+        return .None
+    }
+    r.actors += 1
+    r.enter()
+    .Some(move start)
+}
+
+/// Counts an ended actor out, or hands its place to the next in line.
+fn Roster.exit_actor(mut r: Roster) -> Option<ActorStart> {
+    if r.next_in_line() is .Some(next) { return .Some(move next) }
+    r.actors -= 1
+    r.active -= 1
+    .None
+}
+
+fn Roster.next_in_line(mut r: Roster) -> Option<ActorStart> { if (try r.line.remove(0)) is .Ok(next) { .Some(move next) } else { .None } }
 
 /// Counts an ended attempt out. `left` says that it had been told to suspend.
 fn Roster.exit(mut r: Roster, left: bool) {
@@ -101,8 +134,10 @@ fn Roster.hire(mut r: Roster) -> bool {
     true
 }
 
-fn Roster.close(move r: Roster) {
-    let Roster { parked, .. } = move r
+fn Roster.close(move r: Roster) needs { Runtime } {
+    let Roster { parked, line, .. } = move r
+    // Empty by now, see [[Crew.disband]].
+    for s in move line { s.discard() }
     for p in move parked {
         let Parked { sink, .. } = move p
         std.sync.Sink.release(move sink)
@@ -121,7 +156,7 @@ fn Crew.share(c: Crew) -> Crew {
     Crew { roster: c.roster.share(), duties: c.duties.share(), hirer: c.hirer.share() }
 }
 
-fn Crew.release(move c: Crew) {
+fn Crew.release(move c: Crew) needs { Runtime } {
     let Crew { roster, duties, hirer } = move c
     std.sync.Shared.release_mutex_with(move roster) { move r => r.close() }
     std.sync.Sink.release(move duties)
@@ -130,17 +165,44 @@ fn Crew.release(move c: Crew) {
 
 /// Queues an attempt.
 fn Crew.assign(c: Crew, move start: Start) needs { Runtime, std.sys.Net } {
-    let hiring = std.sync.Shared.with_mutex(c.roster) { mut r =>
-        r.enter()
-        r.hired < std.num.min<u64>(r.active, r.limit)
-    }
+    std.sync.Shared.with_mutex(c.roster) { mut r => r.enter() }
     if c.duties.send(Duty.Attempt { start: move start }) is .Err(.Closed { item } | .Full { item }) {
         // The server is stopping.
         std.sync.Shared.with_mutex(c.roster) { mut r => r.exit(false) }
         item.discard()
         return
     }
-    if hiring { c.hirer.wake() }
+    c.hire()
+}
+
+/// Has [[serve]] start another thread, if there is work for one.
+priv fn Crew.hire(c: Crew) {
+    if (std.sync.Shared.with_mutex(c.roster) { mut r => r.hired < std.num.min<u64>(r.active, r.limit) }) { c.hirer.wake() }
+}
+
+/// Queues an actor's attempt, or puts it in line.
+fn Crew.assign_actor(c: Crew, move start: ActorStart) needs { Runtime, std.sys.Net } {
+    if (std.sync.Shared.with_mutex(c.roster) { mut r => r.enter_actor(move start) }) is .Some(first) {
+        c.queue_actor(move first)
+        c.hire()
+    }
+}
+
+/// Ends an actor's turn, and starts that of the next in line.
+fn Crew.dismiss_actor(c: Crew) needs { Runtime, std.sys.Net } {
+    if (std.sync.Shared.with_mutex(c.roster) { mut r => r.exit_actor() }) is .Some(next) { c.queue_actor(move next) }
+}
+
+priv fn Crew.queue_actor(c: Crew, move start: ActorStart) needs { Runtime, std.sys.Net } {
+    if c.duties.send(Duty.Actor { start: move start }) is .Err(.Closed { item } | .Full { item }) {
+        // The server is stopping, and [[Crew.disband]] sees to the line.
+        item.discard()
+    }
+}
+
+/// Drops whoever is still in line. Each holds a handle on the crew, so it wouldn't go away by itself.
+fn Crew.disband(c: Crew) needs { Runtime } {
+    while (std.sync.Shared.with_mutex(c.roster) { mut r => r.next_in_line() }) is .Some(start) { start.discard() }
 }
 
 fn Duty.discard(move d: Duty) needs { Runtime, std.sys.Net } {
@@ -150,5 +212,6 @@ fn Duty.discard(move d: Duty) needs { Runtime, std.sys.Net } {
             crew.release()
         },
         .Attempt { start } => start.discard(),
+        .Actor { start } => start.discard(),
     }
 }

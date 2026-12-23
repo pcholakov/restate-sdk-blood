@@ -10,7 +10,8 @@ pub struct Options {
     /// Restate's public keys (`publickeyv1_...`). When any are given, unsigned requests get a 401.
     pub identity_keys: Vec<str> = [],
     /// Attempts one connection takes on at once; Restate queues the rest. They share the process's threads
-    /// with those of every other connection, and suspend early when there are too few.
+    /// with those of every other connection, and suspend early when there are too few. Actors stand in line
+    /// for theirs instead.
     pub max_concurrent: u32 = 200,
 }
 
@@ -40,14 +41,14 @@ priv linear struct Live {
 }
 
 /// Response bytes waiting for flow-control credit.
-priv struct Reply {
+struct Reply {
     stream: u32,
     backlog: std.bytes.Bytes,
     sent: u64 = 0,
     ended: bool = false,
 }
 
-priv struct Wire {
+struct Wire {
     h2: http.H2Conn,
     input: std.bytes.Bytes,
     output: std.bytes.Bytes,
@@ -63,6 +64,8 @@ priv const READ_CHUNK: u64 = 65_536
 priv const SEND_CHUNK: u64 = 1_048_576
 /// How much of a request may wait for its attempt, and so what one stream can make us buffer.
 priv const STREAM_WINDOW: u32 = 1_048_576
+/// How long a connection takes at most to say goodbye.
+priv const PARTING_MS: u64 = 200
 priv const SOCKET: std.sys.Token = std.sys.Token { raw: 0 }
 priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 1 }
 
@@ -76,7 +79,7 @@ priv fn would_block(e: std.sys.IoError) -> bool {
 
 // ── Replies ─────────────────────────────────────────────────────────────────────────────────
 
-priv fn Wire.reply_index(w: Wire, stream: u32) -> Option<u64> { w.replies.find_index { r => r.stream == stream } }
+fn Wire.reply_index(w: Wire, stream: u32) -> Option<u64> { w.replies.find_index { r => r.stream == stream } }
 
 /// Sends the head and opens a [[Reply]]. A stream that can't take it is reset, which does nothing
 /// when the peer already closed it.
@@ -94,7 +97,7 @@ priv fn Wire.head(mut w: Wire, stream: u32, status: u16, headers: [Header]) {
 }
 
 /// Resets a stream that we can't answer, so that Restate retries.
-priv fn Wire.break_off(mut w: Wire, stream: u32) {
+fn Wire.break_off(mut w: Wire, stream: u32) {
     w.replies.retain { r => r.stream != stream }
     w.h2.reset(stream, .Internal, mut w.output)
     w.broken.push(stream)
@@ -178,7 +181,9 @@ priv fn route(e: Endpoint, move headers: Vec<Header>) -> Route needs { Runtime }
     }
     if parts[n - 1] == "health" { return refuse(200u16, "ok") }
     if parts[n - 1] == "discover" {
-        return match manifest_version(header_value(headers, "accept")) {
+        return match manifest_version(header_value(headers, "accept"), e.oldest_manifest_version) {
+            .Some(v) if v < e.oldest_manifest_version && e.oldest_manifest_version == ACTOR_MANIFEST =>
+                refuse(415u16, "an actor here needs a Restate server with actors, which speaks the explicit recovery protocol"),
             // An older server would drop the settings it doesn't know, or refuse the manifest without saying why.
             .Some(v) if v < e.oldest_manifest_version => refuse(415u16, "a service here uses @restate.options or @restate.retry, which this Restate server is too old for"),
             .Some(v) => .Answer { status: 200u16, content_type: manifest_type(v), body: e.manifest.clone() },
@@ -228,7 +233,8 @@ priv fn read(mut readers: Vec<Start>, crew: Crew, stream: u32, bytes: [u8], last
 }
 
 /// Tells the attempt on `stream` that its request broke off. It still ends the stream on our side.
-priv fn cut_off(live: Vec<Live>, mut readers: Vec<Start>, crew: Crew, stream: u32) needs { Runtime, std.sys.Net } {
+priv fn cut_off(live: Vec<Live>, mut readers: Vec<Start>, mut actors: Vec<LiveActor>, crew: Crew, stream: u32) needs { Runtime, std.sys.Net } {
+    drop_actor(mut actors, stream)
     if live_index(live, stream) is .Some(i) { live[i].sink.close() }
     hand_over(mut readers, crew, stream)
 }
@@ -264,30 +270,37 @@ priv fn serve_connection(e: Endpoint, crew: Crew, move fd: std.os.Fd)
     let live: Vec<Live> = Vec.new_linear<Live>()
     // The live attempts whose request isn't in yet. They need no thread of their own.
     let readers: Vec<Start> = Vec.new_linear<Start>()
+    let actors: Vec<LiveActor> = Vec.new_linear<LiveActor>()
     while !std.tasks.scope_cancelled() {
-        drain_outbox(mut w, mut live, outbox)
+        drain_outbox(mut w, mut live, mut actors, outbox)
+        let next_beat = keep_alive(mut w, mut actors)
         w.pump_replies()
-        for stream in w.broken { cut_off(live, mut readers, crew, stream) }
+        for stream in w.broken { cut_off(live, mut readers, mut actors, crew, stream) }
         w.broken.clear()
         if !(w.flush(fd)) { break }
         if !(w.arm(mut poller, fd)) { break }
         events.clear()
-        if (try std.sys.Poll.wait(mut poller, mut events, .None)) is .Err(_) { break }
+        if (try std.sys.Poll.wait(mut poller, mut events, next_beat)) is .Err(_) { break }
         let readable = events.any { ev => ev.token == SOCKET && (ev.readable || ev.hangup || ev.error) }
         if !readable { continue }
         if !(w.fill(fd)) { break }
-        if !(receive(e, mut w, mut live, mut readers, crew, outbox, waker)) {
+        if !(receive(e, mut w, mut live, mut readers, mut actors, crew, outbox, waker)) {
             // A connection error queued a GOAWAY that says why.
             let _ = w.flush(fd)
             break
         }
     }
+    if std.tasks.scope_cancelled() && actors.len_linear() > 0 {
+        shut_down_actors(mut w, mut actors)
+        w.part(fd)
+    }
     for s in move readers { s.discard() }
     for l in move live { l.finish() }
+    for a in move actors { a.abandon() }
 }
 
 /// Applies everything the attempts have produced since the last turn.
-priv fn drain_outbox(mut w: Wire, mut live: Vec<Live>, outbox: std.sync.Channel<Outbound>) {
+priv fn drain_outbox(mut w: Wire, mut live: Vec<Live>, mut actors: Vec<LiveActor>, outbox: std.sync.Channel<Outbound>) needs { Runtime } {
     while outbox.try_recv() is .Ok(message) {
         let Outbound { stream, body } = message
         let over = body is .End | .Abort
@@ -297,6 +310,7 @@ priv fn drain_outbox(mut w: Wire, mut live: Vec<Live>, outbox: std.sync.Channel<
                 live[i].held -= n
                 w.h2.release_stream_capacity(stream, n, mut w.output) ?? ()
             },
+            .Flush => pump_actor(mut w, mut actors, stream),
             .End => if w.reply_index(stream) is .Some(i) { w.replies[i].ended = true },
             .Abort => w.break_off(stream),
         }
@@ -322,6 +336,19 @@ priv fn Wire.flush(mut w: Wire, fd: std.os.Fd) -> bool needs { std.sys.Net } {
     true
 }
 
+/// Sends what is left and closes our side, then gives the peer a moment to close its own. Closing at once
+/// could take back what it hasn't read yet.
+priv fn Wire.part(mut w: Wire, fd: std.os.Fd) needs { Runtime, std.sys.Net } {
+    w.pump_replies()
+    let deadline = Runtime.monotonic_ms() + PARTING_MS
+    while w.flush(fd) && w.output.len() > 0 && Runtime.monotonic_ms() < deadline { Runtime.pause_ms(1) }
+    std.sys.Net.shutdown_write(fd) ?? ()
+    while w.fill(fd) && Runtime.monotonic_ms() < deadline {
+        w.input.clear()
+        Runtime.pause_ms(1)
+    }
+}
+
 /// Watches for writability only while output is stuck.
 priv fn Wire.arm(mut w: Wire, mut poller: std.sys.Poller, fd: std.os.Fd) -> bool needs { std.sys.Poll } {
     let wants = w.output.len() > 0
@@ -342,27 +369,31 @@ priv fn Wire.fill(mut w: Wire, fd: std.os.Fd) -> bool needs { std.sys.Net } {
 }
 
 /// Handles every complete frame in the input; false when the connection has to close.
-priv fn receive(e: Endpoint, mut w: Wire, mut live: Vec<Live>, mut readers: Vec<Start>, crew: Crew, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker)
+priv fn receive(e: Endpoint, mut w: Wire, mut live: Vec<Live>, mut readers: Vec<Start>, mut actors: Vec<LiveActor>, crew: Crew, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker)
     -> bool needs { Runtime, std.sys.Net } {
     let at: u64 = 0
     loop {
         let got = try w.h2.receive_stream(w.input.view_of(), mut at, mut w.output)
         match move got {
-            .Ok(.Some(event)) => handle_event(e, mut w, mut live, mut readers, crew, outbox, waker, move event),
+            .Ok(.Some(event)) => handle_event(e, mut w, mut live, mut readers, mut actors, crew, outbox, waker, move event),
             .Ok(.None) => break,
             // A stream error already queued its reset, and the other streams go on.
-            .Err(err) => if err.stream == 0 { return false } else { cut_off(live, mut readers, crew, err.stream) },
+            .Err(err) => if err.stream == 0 { return false } else { cut_off(live, mut readers, mut actors, crew, err.stream) },
         }
     }
     w.input.consume(at)
     true
 }
 
-priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, mut readers: Vec<Start>, crew: Crew, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker, move event: http.H2StreamEvent)
+priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, mut readers: Vec<Start>, mut actors: Vec<LiveActor>, crew: Crew, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker, move event: http.H2StreamEvent)
     needs { Runtime, std.sys.Net } {
     match move event {
         .Headers { stream, headers, end_stream } => match route(e, plain_headers(headers)) {
             .Answer { status, content_type, body } => w.answer(stream, status, content_type, body),
+            .Invoke { job } if job.kind.is_actor() => {
+                open_actor(e, mut w, mut actors, crew, outbox, waker, stream, job)
+                if end_stream { let _ = feed_actor(mut w, mut actors, crew, stream, [], true) }
+            },
             .Invoke { job } => {
                 let vm = try { Vm.open(job.headers)? } catch {
                     VmRefused { code, message } => return w.answer(stream, code, "text/plain", message),
@@ -381,7 +412,7 @@ priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, mut readers:
             },
         },
         .Data { stream, bytes, end_stream } => {
-            if read(mut readers, crew, stream, bytes, end_stream) {
+            if feed_actor(mut w, mut actors, crew, stream, bytes, end_stream) || read(mut readers, crew, stream, bytes, end_stream) {
                 w.h2.release_stream_capacity(stream, bytes.len(), mut w.output) ?? ()
             } else if live_index(live, stream) is .Some(i) {
                 live[i].held += bytes.len()
@@ -391,15 +422,37 @@ priv fn handle_event(e: Endpoint, mut w: Wire, mut live: Vec<Live>, mut readers:
                 w.h2.release_stream_capacity(stream, bytes.len(), mut w.output) ?? ()
             }
         },
-        .Trailers { stream, .. } => if !read(mut readers, crew, stream, [], true) && live_index(live, stream) is .Some(i) {
+        .Trailers { stream, .. } => if !feed_actor(mut w, mut actors, crew, stream, [], true) && !read(mut readers, crew, stream, [], true) && live_index(live, stream) is .Some(i) {
             let _ = live[i].sink.send(.End)
         },
         .Reset { stream, .. } => {
             w.replies.retain { r => r.stream != stream }
-            cut_off(live, mut readers, crew, stream)
+            cut_off(live, mut readers, mut actors, crew, stream)
         },
         .Informational { .. } | .GoAway { .. } => (),
     }
+}
+
+/// Answers an invocation of an actor, whose handler runs once Restate's first message is in.
+priv fn open_actor(e: Endpoint, mut w: Wire, mut actors: Vec<LiveActor>, crew: Crew, outbox: std.sync.Channel<Outbound>, waker: std.sys.Waker, stream: u32, job: Job)
+    needs { Runtime } {
+    let vm = try { ActorVm.open(job.headers)? } catch {
+        // Also for a content type of another protocol.
+        VmRefused { code, message } => return w.answer(stream, code, "text/plain", message),
+    }
+    let .Ok((status, answer)) = try vm.response_head() else {
+        vm.close()
+        return w.break_off(stream)
+    }
+    w.head(stream, status, answer)
+    let wakes = std.sync.Channel.unbounded<Wake>()
+    let sink = wakes.sink()
+    let beat_ms = beat_interval(e.services, job.service, job.handler)
+    let start = ActorStart {
+        job: job.clone(), vm: vm.share(), wakes: move wakes,
+        outlet: Outlet { stream, sink: outbox.sink(), waker: waker.share() }, crew: crew.share(),
+    }
+    actors.push_linear(LiveActor { stream, vm: move vm, wakes: move sink, start: .Some(move start), active_ms: Runtime.monotonic_ms(), beat_ms })
 }
 
 // ── The listener ────────────────────────────────────────────────────────────────────────────
@@ -416,6 +469,7 @@ priv fn work(e: Endpoint, duties: std.sync.Channel<Duty>)
                 crew.release()
             },
             .Attempt { start } => run_attempt(move start),
+            .Actor { start } => run_actor(move start),
         }
     }
 }
@@ -431,7 +485,11 @@ pub fn serve(options: Options)
     keys.push_u32_le(options.identity_keys.len().to_u32())
     for k in options.identity_keys { put_str(mut keys, k) }
     let e = Endpoint {
-        manifest: manifest(services, Runtime.min_protocol_version(), Runtime.max_protocol_version()),
+        manifest: manifest(
+            services,
+            Versions { min: Runtime.min_protocol_version(), max: Runtime.max_protocol_version() },
+            Versions { min: Runtime.er_min_protocol_version(), max: Runtime.er_max_protocol_version() },
+        ),
         oldest_manifest_version: oldest_manifest_version(services),
         services,
         keys: std.bytes.Bytes.into_vec(move keys),
@@ -481,4 +539,5 @@ pub fn serve(options: Options)
         std.tasks.scope_token().cancel()
         for t in move threads { std.tasks.Task.join_ok<()>(move t) }
     }
+    crew.disband()
 }

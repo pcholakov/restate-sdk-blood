@@ -356,7 +356,7 @@ pub fn Target.with_header(move t: Target, name: str, value: str) -> Target {
     t
 }
 
-priv fn Target.encode(t: Target) -> std.bytes.Bytes {
+fn Target.encode(t: Target) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     put_str(mut out, t.service)
     put_str(mut out, t.handler)

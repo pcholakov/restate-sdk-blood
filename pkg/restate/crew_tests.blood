@@ -5,45 +5,52 @@ priv fn inlet() -> std.sync.Channel<Inbound> { std.sync.Channel.unbounded<Inboun
 priv fn told_to_suspend(ch: std.sync.Channel<Inbound>) -> bool { ch.try_recv() is .Ok(.Suspend) }
 
 test "a crowded crew suspends whoever has waited longest" {
-    let (a, b) = (inlet(), inlet())
-    let r = Roster.new(4)
-    assert r.limit == 4
-    for _ in 0..4 { r.enter() }
-    let first = r.park(a.sink()) ?? 0
-    let second = r.park(b.sink()) ?? 0
-    r.enter()
-    assert told_to_suspend(a) && !told_to_suspend(b)
-    assert !r.unpark(first)
-    assert r.unpark(second)
-    // One attempt is on its way out for the one that queues, so nobody else has to go.
-    assert !r.is_short()
-    r.exit(true)
-    assert r.active == 4 && r.leaving == 0 && !r.is_short()
-    r.close()
-    std.sync.Channel.release(move a)
-    std.sync.Channel.release(move b)
+    provide { std.sys.Host, Core, Runtime.Native } {
+        let (a, b) = (inlet(), inlet())
+        let r = Roster.new(4)
+        assert r.limit == 4
+        for _ in 0..4 { r.enter() }
+        let first = r.park(a.sink()) ?? 0
+        let second = r.park(b.sink()) ?? 0
+        r.enter()
+        assert told_to_suspend(a) && !told_to_suspend(b)
+        assert !r.unpark(first)
+        assert r.unpark(second)
+        // One attempt is on its way out for the one that queues, so nobody else has to go.
+        assert !r.is_short()
+        r.exit(true)
+        assert r.active == 4 && r.leaving == 0 && !r.is_short()
+        r.close()
+        std.sync.Channel.release(move a)
+        std.sync.Channel.release(move b)
+    }
 }
 
 test "an attempt can't wait while others queue for its thread" {
-    let ch = inlet()
-    let r = Roster.new(2)
-    for _ in 0..3 { r.enter() }
-    assert r.park(ch.sink()) is .None
-    // One was enough.
-    assert r.park(ch.sink()) is .Some(_)
-    r.close()
-    std.sync.Channel.release(move ch)
+    provide { std.sys.Host, Core, Runtime.Native } {
+        let ch = inlet()
+        let r = Roster.new(2)
+        for _ in 0..3 { r.enter() }
+        assert r.park(ch.sink()) is .None
+        // One was enough.
+        assert r.park(ch.sink()) is .Some(_)
+        r.close()
+        std.sync.Channel.release(move ch)
+    }
 }
 
 test "connections leave threads for attempts" {
-    let r = Roster.new(16)
-    assert r.limit == 14
-    for _ in 0..7 { assert r.enter_connection() }
-    assert !r.enter_connection()
-    r.exit_connection()
-    assert r.enter_connection() && r.active == 7
-    let hired: u64 = 0
-    while r.hire() { hired += 1 }
-    assert hired == 7
-    r.close()
+    provide { std.sys.Host, Core, Runtime.Native } {
+        let r = Roster.new(16)
+        assert r.limit == 14
+        for _ in 0..7 { assert r.enter_connection() }
+        assert !r.enter_connection()
+        r.exit_connection()
+        assert r.enter_connection() && r.active == 7
+        let hired: u64 = 0
+        while r.hire() { hired += 1 }
+        assert hired == 7
+        r.close()
+    }
 }
+

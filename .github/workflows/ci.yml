@@ -50,6 +50,15 @@ jobs:
       - name: Build the examples with the local SDK
         run: python3 scripts/release.py v0.0.0 --test linux
       - run: blood build e2e -o target/e2e
+      - run: blood build e2e_actors -o target/e2e_actors
       - run: ./scripts/refused.py
       - run: ./scripts/e2e.py
       - run: ./scripts/e2e.py --experimental
+      # No release has the explicit recovery protocol that actors need, only this image.
+      - name: Install a restate-server with actors
+        run: |
+          id=$(docker create ghcr.io/restatedev/restate:1.8.2-actors)
+          mkdir "$RUNNER_TEMP/actors"
+          docker cp "$id:/usr/local/bin/restate-server" "$RUNNER_TEMP/actors/restate-server"
+          docker rm "$id"
+      - run: PATH="$RUNNER_TEMP/actors:$PATH" ./scripts/actors.py

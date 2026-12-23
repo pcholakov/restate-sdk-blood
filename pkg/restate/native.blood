@@ -1,4 +1,4 @@
-/// The C ABI of `core/src/lib.rs`: Restate's `sdk-shared-core` state machine behind opaque handles.
+/// The C ABI of `core/`: Restate's `sdk-shared-core` state machine behind opaque handles.
 ///
 /// Every op is `priv`, so nothing outside this package can reach a raw handle.
 namespace restate
@@ -47,6 +47,37 @@ pub shareable extern service Core {
     priv fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32 = "rsb_vm_propose_run";
     priv fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32 = "rsb_vm_write_output";
     priv fn end(vm: u64) -> i32 = "rsb_vm_end";
+
+    // `core/src/actor.rs`: the state machine of an actor's attempt, which two threads share.
+    priv fn er_min_protocol_version() -> u32 = "rsb_er_min_protocol_version";
+    priv fn er_max_protocol_version() -> u32 = "rsb_er_max_protocol_version";
+    priv fn er_cancel_handle() -> u32 = "rsb_er_cancel_handle";
+    priv fn er_new(headers: [u8], mut status: i32) -> u64 = "rsb_er_new";
+    priv fn er_share(vm: u64) -> u64 = "rsb_er_share";
+    priv fn er_free(vm: u64) = "rsb_er_free";
+    priv fn er_scratch_len(vm: u64) -> u64 = "rsb_er_scratch_len";
+    priv fn er_scratch_copy(vm: u64, mut dst: [u8]) = "rsb_er_scratch_copy";
+    priv fn er_response_head(vm: u64) -> i32 = "rsb_er_response_head";
+    priv fn er_notify_input(vm: u64, bytes: [u8], mut wake: u32) -> i32 = "rsb_er_notify_input";
+    priv fn er_notify_input_closed(vm: u64, mut wake: u32) -> i32 = "rsb_er_notify_input_closed";
+    priv fn er_take_output(vm: u64, mut last: u32) -> i32 = "rsb_er_take_output";
+    priv fn er_is_ready(vm: u64, mut ready: u32) -> i32 = "rsb_er_is_ready";
+    priv fn er_heartbeat(vm: u64, mut sent: u32) -> i32 = "rsb_er_heartbeat";
+    priv fn er_input(vm: u64) -> i32 = "rsb_er_input";
+    priv fn er_announce(vm: u64) -> u32 = "rsb_er_announce";
+    priv fn er_next(vm: u64, wait: u32, mut handle: u32) -> i32 = "rsb_er_next";
+    priv fn er_call(vm: u64, target: [u8], input: [u8], mut id: u32, mut result: u32) -> i32 = "rsb_er_call";
+    priv fn er_send(vm: u64, target: [u8], input: [u8], execute_at_ms: u64, mut id: u32) -> i32 = "rsb_er_send";
+    priv fn er_cancel_invocation(vm: u64, id: [u8]) -> i32 = "rsb_er_cancel_invocation";
+    priv fn er_attach_invocation(vm: u64, target: [u8], mut handle: u32) -> i32 = "rsb_er_attach_invocation";
+    priv fn er_signal(vm: u64, name: [u8], index: u32, mut handle: u32) -> i32 = "rsb_er_signal";
+    priv fn er_complete_signal(vm: u64, id: [u8], name: [u8], failure_code: u32, payload: [u8]) -> i32 = "rsb_er_complete_signal";
+    priv fn er_state_get(vm: u64, key: [u8], mut handle: u32) -> i32 = "rsb_er_state_get";
+    priv fn er_state_keys(vm: u64, mut handle: u32) -> i32 = "rsb_er_state_keys";
+    priv fn er_state_set(vm: u64, key: [u8], value: [u8]) -> i32 = "rsb_er_state_set";
+    priv fn er_state_clear(vm: u64, key: [u8]) -> i32 = "rsb_er_state_clear";
+    priv fn er_end(vm: u64, failure_code: u32, payload: [u8]) -> i32 = "rsb_er_end";
+    priv fn er_notify_error(vm: u64, code: u32, message: [u8], has_delay: u32, delay_ms: u64) -> i32 = "rsb_er_notify_error";
 }
 
 /// What durable calls run on. Name it in the `needs` of your service's layer.
@@ -97,8 +128,39 @@ pub shareable service Runtime {
     priv fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32;
     priv fn end(vm: u64) -> i32;
 
+    priv fn er_min_protocol_version() -> u32;
+    priv fn er_max_protocol_version() -> u32;
+    priv fn er_cancel_handle() -> u32;
+    priv fn er_new(headers: [u8], mut status: i32) -> u64;
+    priv fn er_share(vm: u64) -> u64;
+    priv fn er_free(vm: u64);
+    priv fn er_scratch_len(vm: u64) -> u64;
+    priv fn er_scratch_copy(vm: u64, mut dst: [u8]);
+    priv fn er_response_head(vm: u64) -> i32;
+    priv fn er_notify_input(vm: u64, bytes: [u8], mut wake: u32) -> i32;
+    priv fn er_notify_input_closed(vm: u64, mut wake: u32) -> i32;
+    priv fn er_take_output(vm: u64, mut last: u32) -> i32;
+    priv fn er_is_ready(vm: u64, mut ready: u32) -> i32;
+    priv fn er_heartbeat(vm: u64, mut sent: u32) -> i32;
+    priv fn er_input(vm: u64) -> i32;
+    priv fn er_announce(vm: u64) -> u32;
+    priv fn er_next(vm: u64, wait: u32, mut handle: u32) -> i32;
+    priv fn er_call(vm: u64, target: [u8], input: [u8], mut id: u32, mut result: u32) -> i32;
+    priv fn er_send(vm: u64, target: [u8], input: [u8], execute_at_ms: u64, mut id: u32) -> i32;
+    priv fn er_cancel_invocation(vm: u64, id: [u8]) -> i32;
+    priv fn er_attach_invocation(vm: u64, target: [u8], mut handle: u32) -> i32;
+    priv fn er_signal(vm: u64, name: [u8], index: u32, mut handle: u32) -> i32;
+    priv fn er_complete_signal(vm: u64, id: [u8], name: [u8], failure_code: u32, payload: [u8]) -> i32;
+    priv fn er_state_get(vm: u64, key: [u8], mut handle: u32) -> i32;
+    priv fn er_state_keys(vm: u64, mut handle: u32) -> i32;
+    priv fn er_state_set(vm: u64, key: [u8], value: [u8]) -> i32;
+    priv fn er_state_clear(vm: u64, key: [u8]) -> i32;
+    priv fn er_end(vm: u64, failure_code: u32, payload: [u8]) -> i32;
+    priv fn er_notify_error(vm: u64, code: u32, message: [u8], has_delay: u32, delay_ms: u64) -> i32;
+
     priv fn wall_ms() -> u64;
     priv fn monotonic_ms() -> u64;
+    priv fn pause_ms(ms: i64);
 }
 
 pub layer restate.Runtime.Native: Runtime needs { Core, std.sys.Clock } {
@@ -141,6 +203,36 @@ pub layer restate.Runtime.Native: Runtime needs { Core, std.sys.Clock } {
     fn propose_run(vm: u64, handle: u32, kind: u32, code: u32, payload: [u8], attempt_ms: u64, policy: [u8]) -> i32 { Core.propose_run(vm, handle, kind, code, payload, attempt_ms, policy) }
     fn write_output(vm: u64, failure_code: u32, payload: [u8]) -> i32 { Core.write_output(vm, failure_code, payload) }
     fn end(vm: u64) -> i32 { Core.end(vm) }
+    fn er_min_protocol_version() -> u32 { Core.er_min_protocol_version() }
+    fn er_max_protocol_version() -> u32 { Core.er_max_protocol_version() }
+    fn er_cancel_handle() -> u32 { Core.er_cancel_handle() }
+    fn er_new(headers: [u8], mut status: i32) -> u64 { Core.er_new(headers, mut status) }
+    fn er_share(vm: u64) -> u64 { Core.er_share(vm) }
+    fn er_free(vm: u64) { Core.er_free(vm) }
+    fn er_scratch_len(vm: u64) -> u64 { Core.er_scratch_len(vm) }
+    fn er_scratch_copy(vm: u64, mut dst: [u8]) { Core.er_scratch_copy(vm, mut dst) }
+    fn er_response_head(vm: u64) -> i32 { Core.er_response_head(vm) }
+    fn er_notify_input(vm: u64, bytes: [u8], mut wake: u32) -> i32 { Core.er_notify_input(vm, bytes, mut wake) }
+    fn er_notify_input_closed(vm: u64, mut wake: u32) -> i32 { Core.er_notify_input_closed(vm, mut wake) }
+    fn er_take_output(vm: u64, mut last: u32) -> i32 { Core.er_take_output(vm, mut last) }
+    fn er_is_ready(vm: u64, mut ready: u32) -> i32 { Core.er_is_ready(vm, mut ready) }
+    fn er_heartbeat(vm: u64, mut sent: u32) -> i32 { Core.er_heartbeat(vm, mut sent) }
+    fn er_input(vm: u64) -> i32 { Core.er_input(vm) }
+    fn er_announce(vm: u64) -> u32 { Core.er_announce(vm) }
+    fn er_next(vm: u64, wait: u32, mut handle: u32) -> i32 { Core.er_next(vm, wait, mut handle) }
+    fn er_call(vm: u64, target: [u8], input: [u8], mut id: u32, mut result: u32) -> i32 { Core.er_call(vm, target, input, mut id, mut result) }
+    fn er_send(vm: u64, target: [u8], input: [u8], execute_at_ms: u64, mut id: u32) -> i32 { Core.er_send(vm, target, input, execute_at_ms, mut id) }
+    fn er_cancel_invocation(vm: u64, id: [u8]) -> i32 { Core.er_cancel_invocation(vm, id) }
+    fn er_attach_invocation(vm: u64, target: [u8], mut handle: u32) -> i32 { Core.er_attach_invocation(vm, target, mut handle) }
+    fn er_signal(vm: u64, name: [u8], index: u32, mut handle: u32) -> i32 { Core.er_signal(vm, name, index, mut handle) }
+    fn er_complete_signal(vm: u64, id: [u8], name: [u8], failure_code: u32, payload: [u8]) -> i32 { Core.er_complete_signal(vm, id, name, failure_code, payload) }
+    fn er_state_get(vm: u64, key: [u8], mut handle: u32) -> i32 { Core.er_state_get(vm, key, mut handle) }
+    fn er_state_keys(vm: u64, mut handle: u32) -> i32 { Core.er_state_keys(vm, mut handle) }
+    fn er_state_set(vm: u64, key: [u8], value: [u8]) -> i32 { Core.er_state_set(vm, key, value) }
+    fn er_state_clear(vm: u64, key: [u8]) -> i32 { Core.er_state_clear(vm, key) }
+    fn er_end(vm: u64, failure_code: u32, payload: [u8]) -> i32 { Core.er_end(vm, failure_code, payload) }
+    fn er_notify_error(vm: u64, code: u32, message: [u8], has_delay: u32, delay_ms: u64) -> i32 { Core.er_notify_error(vm, code, message, has_delay, delay_ms) }
     fn wall_ms() -> u64 { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
     fn monotonic_ms() -> u64 { std.sys.Clock.now() / 1_000_000 }
+    fn pause_ms(ms: i64) { std.sys.Clock.sleep(std.time.millis(ms)) }
 }

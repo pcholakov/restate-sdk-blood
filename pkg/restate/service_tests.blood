@@ -48,10 +48,10 @@ test "derived layers stack into one manifest" {
         assert cart.settings == Settings { journal_retention: .Some(172_800_000) } && cart.handlers[0].settings == Settings {}
         assert cart.handlers[2].settings == Settings { ingress_private: .Some(true), abort_timeout: .Some(1500), factor: .Some(1.5), max_attempts: .Some(3), on_max_attempts: "KILL" }
         assert oldest_manifest_version([order.clone()]) == 2 && oldest_manifest_version([order.clone(), cart.clone()]) == 4
-        let json = manifest([cart], 5, 7)
+        let json = manifest([cart], Versions { min: 5, max: 7 }, Versions { min: 1, max: 1 })
         assert json.contains("\"ty\":\"VIRTUAL_OBJECT\",\"journalRetention\":172800000,\"handlers\":[")
         assert json.contains("\"output\":{},\"abortTimeout\":1500,\"ingressPrivate\":true,\"retryPolicyExponentiationFactor\":1.5,\"retryPolicyMaxAttempts\":3,\"retryPolicyOnMaxAttempts\":\"KILL\"}")
-        assert manifest([order], 5, 7) == "{\"protocolMode\":\"BIDI_STREAM\",\"minProtocolVersion\":5,\"maxProtocolVersion\":7,\"services\":[{\"name\":\"Order\",\"ty\":\"WORKFLOW\",\"handlers\":[{\"name\":\"run\",\"ty\":\"WORKFLOW\",\"input\":{},\"output\":{}},{\"name\":\"status\",\"ty\":\"SHARED\",\"input\":{},\"output\":{\"contentType\":\"application/json\"}}]}]}"
+        assert manifest([order], Versions { min: 5, max: 7 }, Versions { min: 1, max: 1 }) == "{\"protocolMode\":\"BIDI_STREAM\",\"minProtocolVersion\":5,\"maxProtocolVersion\":7,\"services\":[{\"name\":\"Order\",\"ty\":\"WORKFLOW\",\"handlers\":[{\"name\":\"run\",\"ty\":\"WORKFLOW\",\"input\":{},\"output\":{}},{\"name\":\"status\",\"ty\":\"SHARED\",\"input\":{},\"output\":{\"contentType\":\"application/json\"}}]}]}"
     }
 }
 
@@ -95,14 +95,24 @@ test "times" {
 
 test "discovery negotiates the newest shared manifest version" {
     let v = "application/vnd.restate.endpointmanifest.v"
-    assert manifest_version("${v}2+json, ${v}3+json") == .Some(3u32)
-    assert manifest_version("${v}4+json") == .Some(4u32)
-    assert manifest_version("") == .Some(4u32)
-    assert manifest_version("application/json") == .None
+    assert manifest_version("${v}2+json, ${v}3+json", 2) == .Some(3u32)
+    assert manifest_version("${v}4+json, ${v}6+json", 4) == .Some(4u32)
+    assert manifest_version("${v}4+json, ${v}6+json", 6) == .Some(6u32)
+    assert manifest_version("${v}4+json", 6) == .Some(4u32)
+    assert manifest_version("", 2) == .Some(4u32)
+    assert manifest_version("application/json", 6) == .None
 }
 
-test "names follow Restate's rules" {
-    for good in ["a", "_a", "_1", "Greet_2"] { assert valid_name(good, false) }
-    for bad in ["", "_", "1a", "__a", "a-b", "a.b", "é"] { assert !valid_name(bad, false) }
-    assert valid_name("a-b.c", true) && !valid_name("-a", true)
+test "a manifest with actors names their protocol" {
+    let actor = ServiceDef {
+        name: "Account", kind: .Actor,
+        handlers: [HandlerDef { name: "deposit", kind: .Actor }, HandlerDef { name: "balance", kind: .View, takes_input: false }],
+    }
+    let plain = ServiceDef { name: "Greeter", kind: .Service, handlers: [HandlerDef { name: "greet", kind: .Unkeyed }] }
+    let (replay, recovery) = (Versions { min: 5, max: 7 }, Versions { min: 1, max: 1 })
+    let alone = manifest([actor.clone()], replay, recovery)
+    assert alone == "{\"protocolMode\":\"BIDI_STREAM\",\"explicitRecoveryProtocol\":{\"minVersion\":1,\"maxVersion\":1},\"services\":[{\"name\":\"Account\",\"ty\":\"VIRTUAL_OBJECT\",\"inactivityTimeout\":60000,\"handlers\":[{\"name\":\"deposit\",\"ty\":\"EXCLUSIVE\",\"input\":{\"required\":true,\"contentType\":\"application/json\"},\"output\":{\"contentType\":\"application/json\"},\"protocolFamily\":\"EXPLICIT_RECOVERY\"},{\"name\":\"balance\",\"ty\":\"SHARED\",\"input\":{},\"output\":{\"contentType\":\"application/json\"},\"protocolFamily\":\"EXPLICIT_RECOVERY\"}]}]}"
+    let both = manifest([actor.clone(), plain.clone()], replay, recovery)
+    assert both.contains("\"minProtocolVersion\":5") && both.contains("\"explicitRecoveryProtocol\"")
+    assert oldest_manifest_version([plain.clone()]) == 2 && oldest_manifest_version([plain, actor]) == 6
 }

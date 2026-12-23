@@ -4,3 +4,4 @@
 *.db
 restate-data/
 /pkg/restate/lib/
+__pycache__/
